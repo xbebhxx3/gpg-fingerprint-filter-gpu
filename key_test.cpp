@@ -14,6 +14,7 @@ CudaManager::CudaManager(int n_block, int thread_per_block, unsigned long base_t
     CU_CALL(cuInit, 0);
     CU_CALL(cuDeviceGet, &cu_device, 0);
     CU_CALL(cuDevicePrimaryCtxRetain, &cu_context, cu_device);
+    CU_CALL(cuCtxSetCurrent, cu_context);
 
     for (int s = 0; s < NUM_STREAMS; s++) {
         CU_CALL(cuStreamCreate, &streams_[s], CU_STREAM_NON_BLOCKING);
