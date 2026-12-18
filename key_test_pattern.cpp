@@ -19,7 +19,44 @@ static std::string hex_u32(u32 v) {
     return ss.str();
 }
 
-static std::string compile_single_pattern(const std::string &pattern, u32 &used_words, double &pat_prob) {
+static constexpr inline u32 rotl32_host(u32 x, u32 n) {
+    return (x << n) | (x >> (32u - n));
+}
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int popcount16(u32 m) {
+    int c = 0;
+    for (int i = 0; i < 16; i++)
+        c += static_cast<int>((m >> i) & 1u);
+    return c;
+}
+
+// Encoding for tmp_out items:
+//   -100 .. -85 : exact hex literal (value = item + 100, in 0..15)
+//   -200 - mask : character class 16-bit mask (mask = -(item + 200), in 1..65535)
+//   >= 0        : variable symbol anchored at first occurrence index
+static inline bool is_char_class(int item) { return item <= -200; }
+static inline u32 char_class_mask(int item) { return static_cast<u32>(-(item + 200)); }
+
+struct CompiledBranch {
+    std::string h4_guard;     // condition depending ONLY on h4 (empty if branch doesn't constrain h4)
+    std::string rest_expr;    // condition on h0..h3 (empty if branch only constrains h4)
+    std::string full_expr;    // full combined condition
+    bool exact_h4_lit = false;
+    u32 exact_h4_val = 0;
+};
+
+static bool compile_single_pattern(const std::string &pattern,
+                                   u32 &used_words,
+                                   double &pat_prob,
+                                   CompiledBranch &out) {
+    out = CompiledBranch{};
     std::vector<int> tmp_out;
     std::map<char, int> symbol_map;
 
@@ -37,21 +74,67 @@ static std::string compile_single_pattern(const std::string &pattern, u32 &used_
                 if (bra == -1)
                     bra = static_cast<int>(tmp_out.size());
                 else
-                    return "";
+                    return false;
                 break;
             case ')':
                 if (bra != -1)
                     ket = static_cast<int>(tmp_out.size());
                 else
-                    return "";
+                    return false;
                 break;
+            case '[': {
+                ++p;
+                bool negate = false;
+                if (*p == '^') {
+                    negate = true;
+                    ++p;
+                }
+                u32 mask = 0;
+                while (*p && *p != ']') {
+                    int lo = hex_val(*p);
+                    if (lo < 0)
+                        return false;
+                    if (p[1] == '-' && p[2] && p[2] != ']') {
+                        int hi = hex_val(p[2]);
+                        if (hi < 0 || hi < lo)
+                            return false;
+                        for (int v = lo; v <= hi; v++)
+                            mask |= (1u << v);
+                        p += 3;
+                    } else {
+                        mask |= (1u << lo);
+                        p += 1;
+                    }
+                }
+                if (*p != ']')
+                    return false;
+                if (negate)
+                    mask = (~mask) & 0xFFFFu;
+                if (mask == 0u)
+                    return false;
+
+                // Single-digit class folds directly into exact literal (zero extra cost).
+                if (popcount16(mask) == 1) {
+                    int digit = 0;
+                    while (((mask >> digit) & 1u) == 0) digit++;
+                    tmp_out.push_back(digit - 100);
+                } else {
+                    tmp_out.push_back(-200 - static_cast<int>(mask));
+                }
+
+                if (ket != -1)
+                    bra = ket = -1;
+                break;
+            }
             case '{': {
                 unsigned long num = std::strtoul(++p, const_cast<char**>(&p), 10);
                 if (*p != '}' || num == 0)
-                    return "";
+                    return false;
 
                 int i0, i1;
                 if (ket == -1) {
+                    if (tmp_out.empty())
+                        return false;
                     i0 = static_cast<int>(tmp_out.size()) - 1;
                     i1 = static_cast<int>(tmp_out.size());
                 } else {
@@ -73,7 +156,7 @@ static std::string compile_single_pattern(const std::string &pattern, u32 &used_
                         symbol_map[symbol] = static_cast<int>(tmp_out.size());
                     tmp_out.push_back(symbol_map[symbol]);
                 } else {
-                    return "";
+                    return false;
                 }
 
                 if (ket != -1)
@@ -84,46 +167,98 @@ static std::string compile_single_pattern(const std::string &pattern, u32 &used_
 
     const int offset = 40 - static_cast<int>(tmp_out.size());
     if (offset < 0 || (bra != -1 && ket == -1))
-        return "";
+        return false;
 
     u32 lit_mask[5] = {};
     u32 lit_val[5] = {};
     std::map<int, std::vector<int>> eq_groups;
+    std::vector<std::string> h4_clauses;
+    std::vector<std::string> rest_clauses;
 
-    int constraints = 0;
+    double prob = 1.0;
     for (size_t i = 0; i < tmp_out.size(); i++) {
         const int item = tmp_out[i];
-        if (item != static_cast<int>(i))
-            constraints++;
         const int pos = static_cast<int>(i) + offset;
         const int word = pos >> 3;
         const int nibble = pos & 7;
         const u32 shift = static_cast<u32>((7 - nibble) * 4);
 
-        if (item < 0) {
+        if (is_char_class(item)) {
+            const u32 mask = char_class_mask(item);
+            if (mask == 0xFFFFu) {
+                // Full hex wildcard [0-9a-f]: emit zero instructions!
+                continue;
+            }
+            used_words |= (1u << word);
+            prob *= static_cast<double>(popcount16(mask)) / 16.0;
+
+            const std::string nib_expr = "((h" + std::to_string(word) + " >> " +
+                                         std::to_string(shift) + ") & 0xFu)";
+
+            // Check if mask is a contiguous range [lo..hi] -> 2-instruction unsigned wrap check.
+            int lo = -1, hi = -1;
+            bool is_range = true;
+            for (int v = 0; v < 16; v++) {
+                if ((mask >> v) & 1u) {
+                    if (lo == -1) lo = v;
+                    else if (hi != v - 1) { is_range = false; break; }
+                    hi = v;
+                }
+            }
+
+            std::string expr;
+            if (is_range) {
+                if (lo == 0)
+                    expr = "(" + nib_expr + " <= " + hex_u32(static_cast<u32>(hi)) + ")";
+                else
+                    expr = "((" + nib_expr + " - " + hex_u32(static_cast<u32>(lo)) +
+                           ") <= " + hex_u32(static_cast<u32>(hi - lo)) + ")";
+            } else {
+                // Non-contiguous subset -> 16-bit lookup mask shift.
+                expr = "((" + hex_u32(mask) + " >> " + nib_expr + ") & 1u)";
+            }
+
+            if (word == 4)
+                h4_clauses.push_back(std::move(expr));
+            else
+                rest_clauses.push_back(std::move(expr));
+        } else if (item < 0) {
             const u32 digit = static_cast<u32>(item + 100);
             lit_mask[word] |= (0xFu << shift);
             lit_val[word] |= (digit << shift);
             used_words |= (1u << word);
+            prob /= 16.0;
         } else {
+            if (item != static_cast<int>(i))
+                prob /= 16.0;
             eq_groups[item].push_back(pos);
         }
     }
 
-    std::vector<std::string> clauses;
+    pat_prob = prob;
 
     // 1. Fixed hex literals packed into at most one word comparison per word.
     for (int w = 4; w >= 0; w--) {
         if (lit_mask[w] == 0u)
             continue;
-        if (lit_mask[w] == 0xFFFFFFFFu)
-            clauses.push_back("(h" + std::to_string(w) + " == " + hex_u32(lit_val[w]) + ")");
+        std::string expr;
+        if (lit_mask[w] == 0xFFFFFFFFu) {
+            expr = "(h" + std::to_string(w) + " == " + hex_u32(lit_val[w]) + ")";
+            if (w == 4) {
+                out.exact_h4_lit = true;
+                out.exact_h4_val = lit_val[4];
+            }
+        } else {
+            expr = "((h" + std::to_string(w) + " & " + hex_u32(lit_mask[w]) +
+                   ") == " + hex_u32(lit_val[w]) + ")";
+        }
+        if (w == 4)
+            h4_clauses.insert(h4_clauses.begin(), std::move(expr));
         else
-            clauses.push_back("((h" + std::to_string(w) + " & " + hex_u32(lit_mask[w]) +
-                              ") == " + hex_u32(lit_val[w]) + ")");
+            rest_clauses.insert(rest_clauses.begin(), std::move(expr));
     }
 
-    // 2. Variable symbol equalities: use shift-XOR-mask for contiguous runs inside one word.
+    // 2. Variable symbol equalities: split h4-only constraints from cross-word constraints.
     for (const auto &kv : eq_groups) {
         const auto &positions = kv.second;
         if (positions.size() < 2)
@@ -132,52 +267,88 @@ static std::string compile_single_pattern(const std::string &pattern, u32 &used_
         for (int p : positions)
             used_words |= (1u << (p >> 3));
 
-        const int first_word = positions.front() >> 3;
-        const bool same_word = std::all_of(positions.begin(), positions.end(),
-                                           [first_word](int p) { return (p >> 3) == first_word; });
-        bool contiguous = same_word;
-        if (contiguous) {
-            for (size_t i = 1; i < positions.size(); i++) {
-                if (positions[i] != positions[i - 1] + 1) {
-                    contiguous = false;
-                    break;
+        std::vector<int> h4_pos;
+        std::vector<int> other_pos;
+        for (int p : positions) {
+            if ((p >> 3) == 4) h4_pos.push_back(p);
+            else other_pos.push_back(p);
+        }
+
+        auto emit_group = [](const std::vector<int> &pts, std::vector<std::string> &dst) {
+            if (pts.size() < 2) return;
+            const int first_word = pts.front() >> 3;
+            const bool same_word = std::all_of(pts.begin(), pts.end(),
+                                               [first_word](int p) { return (p >> 3) == first_word; });
+            bool contiguous = same_word;
+            if (contiguous) {
+                for (size_t i = 1; i < pts.size(); i++) {
+                    if (pts[i] != pts[i - 1] + 1) {
+                        contiguous = false;
+                        break;
+                    }
                 }
             }
-        }
 
-        if (contiguous) {
-            const int len = static_cast<int>(positions.size());
-            const int end_nib = positions.back() & 7;
-            const u32 mask = ((1u << ((len - 1) * 4)) - 1u) << ((7 - end_nib) * 4);
-            const std::string hw = "h" + std::to_string(first_word);
-            clauses.push_back("(((" + hw + " ^ (" + hw + " >> 4)) & " + hex_u32(mask) + ") == 0u)");
-        } else {
-            const int ref_pos = positions.front();
-            const std::string ref_expr = "((h" + std::to_string(ref_pos >> 3) + " >> " +
-                                         std::to_string((7 - (ref_pos & 7)) * 4) + ") & 0xFu)";
-            for (size_t i = 1; i < positions.size(); i++) {
-                const int p = positions[i];
+            if (contiguous) {
+                const int len = static_cast<int>(pts.size());
+                const int end_nib = pts.back() & 7;
+                const u32 mask = ((1u << ((len - 1) * 4)) - 1u) << ((7 - end_nib) * 4);
+                const std::string hw = "h" + std::to_string(first_word);
+                dst.push_back("(((" + hw + " ^ (" + hw + " >> 4)) & " + hex_u32(mask) + ") == 0u)");
+            } else {
+                const int ref_pos = pts.front();
+                const std::string ref_expr = "((h" + std::to_string(ref_pos >> 3) + " >> " +
+                                             std::to_string((7 - (ref_pos & 7)) * 4) + ") & 0xFu)";
+                for (size_t i = 1; i < pts.size(); i++) {
+                    const int p = pts[i];
+                    const std::string cmp_expr = "((h" + std::to_string(p >> 3) + " >> " +
+                                                 std::to_string((7 - (p & 7)) * 4) + ") & 0xFu)";
+                    dst.push_back("(" + cmp_expr + " == " + ref_expr + ")");
+                }
+            }
+        };
+
+        if (h4_pos.size() >= 2 && other_pos.empty()) {
+            emit_group(h4_pos, h4_clauses);
+        } else if (h4_pos.size() >= 2) {
+            emit_group(h4_pos, h4_clauses);
+            const int ref_pos = h4_pos.front();
+            const std::string ref_expr = "((h4 >> " + std::to_string((7 - (ref_pos & 7)) * 4) + ") & 0xFu)";
+            for (int p : other_pos) {
                 const std::string cmp_expr = "((h" + std::to_string(p >> 3) + " >> " +
                                              std::to_string((7 - (p & 7)) * 4) + ") & 0xFu)";
-                clauses.push_back("(" + cmp_expr + " == " + ref_expr + ")");
+                rest_clauses.push_back("(" + cmp_expr + " == " + ref_expr + ")");
             }
+        } else {
+            emit_group(positions, rest_clauses);
         }
     }
 
-    pat_prob = std::pow(16.0, -constraints);
-    if (clauses.empty())
-        return "1";
+    auto join_and = [](const std::vector<std::string> &vec) {
+        if (vec.empty()) return std::string();
+        std::stringstream ss;
+        for (size_t i = 0; i < vec.size(); i++) {
+            if (i > 0) ss << " && ";
+            ss << vec[i];
+        }
+        return ss.str();
+    };
 
-    std::stringstream ss;
-    for (size_t i = 0; i < clauses.size(); i++) {
-        if (i > 0)
-            ss << " && ";
-        ss << clauses[i];
-    }
-    return ss.str();
+    out.h4_guard = join_and(h4_clauses);
+    out.rest_expr = join_and(rest_clauses);
+
+    if (out.h4_guard.empty() && out.rest_expr.empty())
+        out.full_expr = "1";
+    else if (out.h4_guard.empty())
+        out.full_expr = out.rest_expr;
+    else if (out.rest_expr.empty())
+        out.full_expr = out.h4_guard;
+    else
+        out.full_expr = out.h4_guard + " && " + out.rest_expr;
+
+    return true;
 }
 
-// Emits unrolled SHA-1 rounds [start_i, end_i] using cyclic register naming (zero MOVs).
 static int precomputed_chunk0_ext_idx(int i) {
     switch (i) {
         case 16: return 0;
@@ -193,9 +364,12 @@ static int precomputed_chunk0_ext_idx(int i) {
 }
 
 static std::array<std::string, 5> emit_sha1_rounds(
-        std::stringstream &ss, int start_i, int end_i, bool is_chunk0) {
-    std::array<std::string, 5> v = {"a", "b", "c", "d", "e"};
-
+        std::stringstream &ss,
+        int start_i,
+        int end_i,
+        bool is_chunk0,
+        std::array<std::string, 5> v,
+        bool skip_final_v1_rot) {
     for (int i = start_i; i <= end_i; i++) {
         const char *f_fn;
         const char *k_hex;
@@ -213,10 +387,9 @@ static std::array<std::string, 5> emit_sha1_rounds(
             k_hex = "0xCA62C1D6u";
         }
 
+        std::string w_expr;
         if (i < 16) {
-            ss << "    " << v[4] << " += rotl32(" << v[0] << ", 5) + "
-               << f_fn << "(" << v[1] << ", " << v[2] << ", " << v[3] << ") + "
-               << k_hex << " + w[" << i << "];\n";
+            w_expr = "w[" + std::to_string(i) + "]";
         } else {
             const int i0 = i & 15;
             const int i3 = (i - 3) & 15;
@@ -229,17 +402,17 @@ static std::array<std::string, 5> emit_sha1_rounds(
                 ss << "    w[" << i0 << "] = rotl32(sha1_parity(w[" << i3 << "], w[" << i8
                    << "], w[" << i14 << "]) ^ w[" << i0 << "], 1);\n";
             }
-            ss << "    " << v[4] << " += rotl32(" << v[0] << ", 5) + "
-               << f_fn << "(" << v[1] << ", " << v[2] << ", " << v[3] << ") + "
-               << k_hex << " + w[" << i0 << "];\n";
+            w_expr = "w[" + std::to_string(i0) + "]";
         }
 
-        // Skip rotating v[1] on the final round if no subsequent round reads it.
-        if (i < end_i || end_i >= 77) {
+        ss << "    " << v[4] << " += rotl32(" << v[0] << ", 5) + "
+           << f_fn << "(" << v[1] << ", " << v[2] << ", " << v[3] << ") + "
+           << k_hex << " + " << w_expr << ";\n";
+
+        if (!(skip_final_v1_rot && i == end_i)) {
             ss << "    " << v[1] << " = rotl32(" << v[1] << ", 30);\n";
         }
 
-        // Rotate variable names right by 1: (a,b,c,d,e) -> (e,a,b,c,d).
         v = {v[4], v[0], v[1], v[2], v[3]};
     }
 
@@ -258,29 +431,45 @@ static std::string build_fused_kernel_src(
         const std::string &input, u32 n_chunk, u32 thread_per_block) {
     u32 used_words = 0;
     std::string buffer = input + "|";
-    std::vector<std::string> branches;
+    std::vector<CompiledBranch> branches;
 
     size_t pos;
     while ((pos = buffer.find('|')) != std::string::npos) {
         std::string pat = buffer.substr(0, pos);
         buffer.erase(0, pos + 1);
         double pat_prob = 0.0;
-        std::string code = compile_single_pattern(pat, used_words, pat_prob);
-        if (code.empty())
+        CompiledBranch br;
+        if (!compile_single_pattern(pat, used_words, pat_prob, br))
             return "";
-        branches.push_back(std::move(code));
+        branches.push_back(std::move(br));
     }
 
     if (branches.empty())
         return "";
 
-    // Truncate final SHA-1 chunk to the minimum round needed for the lowest inspected word.
     int final_end_round = 75;
     if (used_words & 0x01u)      final_end_round = 79;
     else if (used_words & 0x02u) final_end_round = 78;
     else if (used_words & 0x04u) final_end_round = 77;
     else if (used_words & 0x08u) final_end_round = 76;
     else                         final_end_round = 75;
+
+    const bool single_chunk = (n_chunk == 1);
+    const bool need_h0 = (used_words & 0x01u) != 0;
+    const bool need_h1 = (used_words & 0x02u) != 0;
+    const bool need_h2 = (used_words & 0x04u) != 0;
+    const bool need_h3 = (used_words & 0x08u) != 0;
+    const bool need_h4 = (used_words & 0x10u) != 0;
+
+    const bool all_have_h4_guard = std::all_of(
+        branches.begin(), branches.end(),
+        [](const CompiledBranch &b) { return !b.h4_guard.empty(); });
+    const bool use_early_reject = all_have_h4_guard && (final_end_round > 75);
+
+    const bool use_direct_a75 = single_chunk && (branches.size() == 1) && branches[0].exact_h4_lit;
+    const u32 target_a75 = use_direct_a75
+        ? rotl32_host(branches[0].exact_h4_val - 0xC3D2E1F0u, 2u)
+        : 0u;
 
     std::stringstream ss;
     ss << R"(
@@ -349,23 +538,79 @@ void fused_sha1_pattern(
     u32 e = 0x98BADCFEu;
 )";
 
-    const bool single_chunk = (n_chunk == 1);
-    const bool need_h0 = (used_words & 0x01u) != 0;
-    const bool need_h1 = (used_words & 0x02u) != 0;
-    const bool need_h2 = (used_words & 0x04u) != 0;
-    const bool need_h3 = (used_words & 0x08u) != 0;
-    const bool need_h4 = (used_words & 0x10u) != 0;
+    const std::array<std::string, 5> init_v = {"a", "b", "c", "d", "e"};
 
-    const int chunk0_end = single_chunk ? final_end_round : 79;
-    auto v0 = emit_sha1_rounds(ss, 2, chunk0_end, true);
+    auto emit_tail_and_check = [&](bool is_ch0, const std::array<std::string, 5> &v_start,
+                                   const char *h0_init, const char *h1_init,
+                                   const char *h2_init, const char *h3_init,
+                                   bool add_assign) {
+        const std::string op = add_assign ? " += " : " = ";
+        const std::string decl = add_assign ? "    " : "    u32 ";
+
+        if (use_early_reject) {
+            auto v75 = emit_sha1_rounds(ss, is_ch0 ? 2 : 0, 75, is_ch0, v_start, false);
+
+            if (use_direct_a75) {
+                ss << "    if (" << v75[0] << " == " << hex_u32(target_a75) << ") {\n";
+            } else {
+                ss << decl << "h4" << op << "rotl32(" << v75[0] << ", 30)"
+                   << (add_assign ? "" : " + 0xC3D2E1F0u") << ";\n";
+                ss << "    if (";
+                for (size_t i = 0; i < branches.size(); i++) {
+                    if (i > 0) ss << " || ";
+                    ss << "(" << branches[i].h4_guard << ")";
+                }
+                ss << ") {\n";
+            }
+
+            const bool skip_last_rot = (final_end_round <= 76);
+            auto vfin = emit_sha1_rounds(ss, 76, final_end_round, is_ch0, v75, skip_last_rot);
+            if (need_h0) ss << (add_assign ? "        h0 += " : "        u32 h0 = ") << final_word_expr(vfin, final_end_round, 0) << (add_assign ? "" : h0_init) << ";\n";
+            if (need_h1) ss << (add_assign ? "        h1 += " : "        u32 h1 = ") << final_word_expr(vfin, final_end_round, 1) << (add_assign ? "" : h1_init) << ";\n";
+            if (need_h2) ss << (add_assign ? "        h2 += " : "        u32 h2 = ") << final_word_expr(vfin, final_end_round, 2) << (add_assign ? "" : h2_init) << ";\n";
+            if (need_h3) ss << (add_assign ? "        h3 += " : "        u32 h3 = ") << final_word_expr(vfin, final_end_round, 3) << (add_assign ? "" : h3_init) << ";\n";
+
+            if (use_direct_a75) {
+                if (branches[0].rest_expr.empty())
+                    ss << "        atomicMin(result, index);\n";
+                else
+                    ss << "        if (" << branches[0].rest_expr << ") atomicMin(result, index);\n";
+            } else {
+                ss << "        if (";
+                for (size_t i = 0; i < branches.size(); i++) {
+                    if (i > 0) ss << " || ";
+                    ss << "(" << branches[i].full_expr << ")";
+                }
+                ss << ") atomicMin(result, index);\n";
+            }
+            ss << "    }\n";
+        } else if (final_end_round == 75 && use_direct_a75) {
+            auto v75 = emit_sha1_rounds(ss, is_ch0 ? 2 : 0, 75, is_ch0, v_start, true);
+            ss << "    if (" << v75[0] << " == " << hex_u32(target_a75) << ") atomicMin(result, index);\n";
+        } else {
+            const bool skip_last_rot = (final_end_round <= 76);
+            auto vfin = emit_sha1_rounds(ss, is_ch0 ? 2 : 0, final_end_round, is_ch0, v_start, skip_last_rot);
+            if (need_h0) ss << decl << "h0" << op << final_word_expr(vfin, final_end_round, 0) << (add_assign ? "" : h0_init) << ";\n";
+            if (need_h1) ss << decl << "h1" << op << final_word_expr(vfin, final_end_round, 1) << (add_assign ? "" : h1_init) << ";\n";
+            if (need_h2) ss << decl << "h2" << op << final_word_expr(vfin, final_end_round, 2) << (add_assign ? "" : h2_init) << ";\n";
+            if (need_h3) ss << decl << "h3" << op << final_word_expr(vfin, final_end_round, 3) << (add_assign ? "" : h3_init) << ";\n";
+            if (need_h4) ss << decl << "h4" << op << final_word_expr(vfin, final_end_round, 4) << (add_assign ? "" : " + 0xC3D2E1F0u") << ";\n";
+
+            ss << "    if (";
+            for (size_t i = 0; i < branches.size(); i++) {
+                if (i > 0) ss << " || ";
+                ss << "(" << branches[i].full_expr << ")";
+            }
+            ss << ") atomicMin(result, index);\n";
+        }
+    };
 
     if (single_chunk) {
-        if (need_h0) ss << "    u32 h0 = " << final_word_expr(v0, chunk0_end, 0) << " + 0x67452301u;\n";
-        if (need_h1) ss << "    u32 h1 = " << final_word_expr(v0, chunk0_end, 1) << " + 0xEFCDAB89u;\n";
-        if (need_h2) ss << "    u32 h2 = " << final_word_expr(v0, chunk0_end, 2) << " + 0x98BADCFEu;\n";
-        if (need_h3) ss << "    u32 h3 = " << final_word_expr(v0, chunk0_end, 3) << " + 0x10325476u;\n";
-        if (need_h4) ss << "    u32 h4 = " << final_word_expr(v0, chunk0_end, 4) << " + 0xC3D2E1F0u;\n";
+        emit_tail_and_check(true, init_v,
+                            " + 0x67452301u", " + 0xEFCDAB89u",
+                            " + 0x98BADCFEu", " + 0x10325476u", false);
     } else {
+        auto v0 = emit_sha1_rounds(ss, 2, 79, true, init_v, false);
         ss << "    u32 h0 = " << v0[0] << " + 0x67452301u;\n"
            << "    u32 h1 = " << v0[1] << " + 0xEFCDAB89u;\n"
            << "    u32 h2 = " << v0[2] << " + 0x98BADCFEu;\n"
@@ -374,27 +619,23 @@ void fused_sha1_pattern(
 
         for (u32 ch = 1; ch < n_chunk; ch++) {
             const bool last = (ch + 1 == n_chunk);
-            const int end_r = last ? final_end_round : 79;
             ss << "\n    #pragma unroll\n"
                << "    for (int i = 0; i < 16; i++) w[i] = cb[" << (ch * 16) << " + i];\n"
                << "    a = h0; b = h1; c = h2; d = h3; e = h4;\n";
-            auto vc = emit_sha1_rounds(ss, 0, end_r, false);
-            if (!last || need_h0) ss << "    h0 += " << final_word_expr(vc, end_r, 0) << ";\n";
-            if (!last || need_h1) ss << "    h1 += " << final_word_expr(vc, end_r, 1) << ";\n";
-            if (!last || need_h2) ss << "    h2 += " << final_word_expr(vc, end_r, 2) << ";\n";
-            if (!last || need_h3) ss << "    h3 += " << final_word_expr(vc, end_r, 3) << ";\n";
-            if (!last || need_h4) ss << "    h4 += " << final_word_expr(vc, end_r, 4) << ";\n";
+            if (!last) {
+                auto vc = emit_sha1_rounds(ss, 0, 79, false, init_v, false);
+                ss << "    h0 += " << vc[0] << ";\n"
+                   << "    h1 += " << vc[1] << ";\n"
+                   << "    h2 += " << vc[2] << ";\n"
+                   << "    h3 += " << vc[3] << ";\n"
+                   << "    h4 += " << vc[4] << ";\n";
+            } else {
+                emit_tail_and_check(false, init_v, "", "", "", "", true);
+            }
         }
     }
 
-    ss << "\n    if (";
-    for (size_t i = 0; i < branches.size(); i++) {
-        if (i > 0)
-            ss << " || ";
-        ss << "(" << branches[i] << ")";
-    }
-    ss << ") atomicMin(result, index);\n}\n";
-
+    ss << "}\n";
     return ss.str();
 }
 
@@ -407,7 +648,8 @@ static double compute_pattern_probability(const std::string &input) {
         std::string pat = buffer.substr(0, pos);
         buffer.erase(0, pos + 1);
         double pat_prob = 0.0;
-        if (compile_single_pattern(pat, dummy_words, pat_prob).empty())
+        CompiledBranch br;
+        if (!compile_single_pattern(pat, dummy_words, pat_prob, br))
             return 0.0;
         total_prob += pat_prob;
     }

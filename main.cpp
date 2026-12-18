@@ -7,6 +7,7 @@
 
 #include <csignal>
 #include <cstring>
+#include <ctime>
 #include <cstdint>
 
 extern "C" {
@@ -62,8 +63,51 @@ static std::string format_duration(double sec) {
     return buf;
 }
 
-static void save_found_key(const Config &conf, GPGKey &key, u32 result_time) {
+static std::string compute_sha1_hex(const std::vector<uint8_t> &data) {
+    auto rotl = [](uint32_t x, uint32_t n) -> uint32_t {
+        return (x << n) | (x >> (32u - n));
+    };
+    std::vector<uint8_t> buf = data;
+    uint64_t bit_len = static_cast<uint64_t>(buf.size()) * 8ull;
+    buf.push_back(0x80);
+    while ((buf.size() % 64) != 56)
+        buf.push_back(0x00);
+    for (int i = 7; i >= 0; i--)
+        buf.push_back(static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFF));
+
+    uint32_t h0 = 0x67452301u, h1 = 0xEFCDAB89u, h2 = 0x98BADCFEu;
+    uint32_t h3 = 0x10325476u, h4 = 0xC3D2E1F0u;
+    for (size_t off = 0; off < buf.size(); off += 64) {
+        uint32_t w[80];
+        for (int i = 0; i < 16; i++) {
+            size_t o = off + static_cast<size_t>(i) * 4;
+            w[i] = (static_cast<uint32_t>(buf[o]) << 24) |
+                   (static_cast<uint32_t>(buf[o + 1]) << 16) |
+                   (static_cast<uint32_t>(buf[o + 2]) << 8) |
+                   static_cast<uint32_t>(buf[o + 3]);
+        }
+        for (int i = 16; i < 80; i++)
+            w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
+        for (int i = 0; i < 80; i++) {
+            uint32_t f, k;
+            if (i < 20)      { f = d ^ (b & (c ^ d));           k = 0x5A827999u; }
+            else if (i < 40) { f = b ^ c ^ d;                   k = 0x6ED9EBA1u; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+            else             { f = b ^ c ^ d;                   k = 0xCA62C1D6u; }
+            uint32_t tmp = rotl(a, 5) + f + e + k + w[i];
+            e = d; d = c; c = rotl(b, 30); b = a; a = tmp;
+        }
+        h0 += a; h1 += b; h2 += c; h3 += d; h4 += e;
+    }
+    char hex[41];
+    snprintf(hex, sizeof(hex), "%08X%08X%08X%08X%08X", h0, h1, h2, h3, h4);
+    return hex;
+}
+
+static void save_found_key(const Config &conf, GPGKey &key, u32 result_time, double elapsed_sec) {
     key.set_creation_time(result_time);
+    auto fpr_hex = compute_sha1_hex(key.load_fpr_hash_packet());
     auto packet = key.load_seckey_packet();
     // add random to avoid collision
     auto filename = conf.output + "/" + std::to_string(result_time) +
@@ -74,7 +118,16 @@ static void save_found_key(const Config &conf, GPGKey &key, u32 result_time) {
     // user-id packet
     fout.write("\xb4\x06NONAME", 8);
 
+    std::time_t tt = static_cast<std::time_t>(result_time);
+    std::tm utc_tm{};
+    gmtime_r(&tt, &utc_tm);
+    char time_buf[32];
+    std::strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S UTC", &utc_tm);
+
     puts("\nResult found!");
+    printf("Fingerprint:   %s\n", fpr_hex.c_str());
+    printf("Creation time: %u (%s)\n", result_time, time_buf);
+    printf("Elapsed time:  %s (%.3fs)\n", format_duration(elapsed_sec).c_str(), elapsed_sec);
     printf("GPG key written to %s\n", filename.c_str());
 }
 
@@ -98,7 +151,9 @@ int _main(const Config &conf) {
     const double hit_prob = manager.pattern_probability();
     constexpr double LN_100 = 4.60517018598809136804;
 
-    std::unique_ptr<GPGKey> inflight[2];
+    GPGKey inflight[2];
+    bool has_inflight[2] = { false, false };
+    uint8_t fast_pkt[54];
     int slot = 0;
     bool found_and_stop = false;
 
@@ -112,11 +167,16 @@ int _main(const Config &conf) {
             break;
         }
 
-        // Overlap next key preparation & H2D/kernel launch with the other stream.
-        auto next_key = std::unique_ptr<GPGKey>(new GPGKey(key_worker.recv_key()));
-        auto packet = next_key->load_fpr_hash_packet();
-        manager.submit_key(slot, packet);
-        inflight[slot] = std::move(next_key);
+        // Overlap next key preparation & H2D/kernel launch with the other stream (zero heap on ed25519).
+        inflight[slot] = key_worker.recv_key();
+        has_inflight[slot] = true;
+        if (inflight[slot].is_fast_ed25519()) {
+            const size_t pkt_len = inflight[slot].write_fast_ed25519_fpr_packet(fast_pkt);
+            manager.submit_key(slot, fast_pkt, pkt_len);
+        } else {
+            auto packet = inflight[slot].load_fpr_hash_packet();
+            manager.submit_key(slot, packet);
+        }
 
         const int prev = slot ^ 1;
         if (manager.is_pending(prev)) {
@@ -124,11 +184,11 @@ int _main(const Config &conf) {
             count += batch_hashes;
 
             if (result_time != UINT32_MAX) {
-                save_found_key(conf, *inflight[prev], result_time);
+                save_found_key(conf, inflight[prev], result_time, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
                 if (!conf.batch_mode)
                     found_and_stop = true;
             }
-            inflight[prev].reset();
+            has_inflight[prev] = false;
 
             auto t1 = std::chrono::steady_clock::now();
             if (std::chrono::duration<double>(t1 - last_print).count() >= 1.0) {
@@ -158,12 +218,12 @@ int _main(const Config &conf) {
                 continue;
             const u32 result_time = manager.finish_slot(drain);
             count += batch_hashes;
-            if (result_time != UINT32_MAX && inflight[drain]) {
-                save_found_key(conf, *inflight[drain], result_time);
+            if (result_time != UINT32_MAX && has_inflight[drain]) {
+                save_found_key(conf, inflight[drain], result_time, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
                 if (!conf.batch_mode)
                     break;
             }
-            inflight[drain].reset();
+            has_inflight[drain] = false;
         }
     }
 

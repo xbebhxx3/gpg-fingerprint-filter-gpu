@@ -6,12 +6,12 @@ static constexpr inline u32 rotl32(u32 x, u32 n) {
     return (x << n) | (x >> (32u - n));
 }
 
-void CudaManager::prepare_key(const std::vector<u8> &pubkey,
+void CudaManager::prepare_key(const u8 *pubkey_data, size_t pubkey_len,
                               u32 *out_words,
                               u32 &n_chunk,
                               u32 &a1,
                               u32 &const_r1) const {
-    const u32 buf_len = static_cast<u32>(pubkey.size());
+    const u32 buf_len = static_cast<u32>(pubkey_len);
     const u32 pad_zero = (119u - (buf_len % 64u)) % 64u;
     const u32 buf_len2 = buf_len + 1u + pad_zero + 8u;
     const u32 n_words = buf_len2 >> 2;
@@ -20,7 +20,7 @@ void CudaManager::prepare_key(const std::vector<u8> &pubkey,
 
     std::memset(out_words, 0, buf_len2);
 
-    const u8 *src = pubkey.data();
+    const u8 *src = pubkey_data;
     const u32 full_words = buf_len >> 2;
     for (u32 i = 0; i < full_words; i++) {
         const u32 o = i << 2;

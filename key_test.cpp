@@ -52,11 +52,11 @@ CudaManager::~CudaManager() {
         CU_CALL(cuDevicePrimaryCtxRelease, cu_device);
 }
 
-void CudaManager::submit_key(int slot, const std::vector<u8> &key) {
+void CudaManager::submit_key(int slot, const u8 *key_data, size_t key_len) {
     u32 n_chunk = 0;
     u32 a1 = 0;
     u32 const_r1 = 0;
-    prepare_key(key, h_chunks_[slot], n_chunk, a1, const_r1);
+    prepare_key(key_data, key_len, h_chunks_[slot], n_chunk, a1, const_r1);
 
     if (compiled_n_chunk_ != n_chunk) {
         if (cu_module != nullptr) {
