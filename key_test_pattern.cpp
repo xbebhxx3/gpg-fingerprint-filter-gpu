@@ -303,10 +303,9 @@ static std::array<std::string, 5> emit_sha1_rounds(
             w_expr = "w[" + std::to_string(i0) + "]";
         }
 
-        // Balanced 3-input addition tree for optimal IADD3 scheduling on sm_75+
-        ss << "    { u32 _t = " << f_fn << "(" << v[1] << ", " << v[2] << ", " << v[3] << ") + "
-           << w_expr << " + " << k_hex << "; "
-           << v[4] << " = " << v[4] << " + rotl32(" << v[0] << ", 5) + _t; }\n";
+        ss << "    " << v[4] << " += rotl32(" << v[0] << ", 5) + "
+           << f_fn << "(" << v[1] << ", " << v[2] << ", " << v[3] << ") + "
+           << k_hex << " + " << w_expr << ";\n";
 
         if (!(skip_final_v1_rot && i == end_i)) {
             ss << "    " << v[1] << " = rotl32(" << v[1] << ", 30);\n";
