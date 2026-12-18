@@ -22,8 +22,10 @@ private:
     u32 thread_per_block_;
     u32 batch_size_;
     u32 base_time_;
+    u32 ilp_ = 1;
 
     std::string pattern_;
+    std::string dump_ptx_path_;
     double pattern_prob_ = 1.0;
     u32 compiled_n_chunk_ = 0;
 
@@ -58,6 +60,9 @@ public:
     bool is_pending(int slot) const { return slot_pending_[slot]; }
     int num_streams() const { return NUM_STREAMS; }
     double pattern_probability() const { return pattern_prob_; }
+    void set_ilp(u32 ilp) { ilp_ = ilp; compiled_n_chunk_ = 0; }
+    void set_dump_ptx(const std::string &path) { dump_ptx_path_ = path; }
+    u32 ilp() const { return ilp_; }
 };
 
 const char *cuGetErrorName_wrapper(CUresult);

@@ -8,6 +8,7 @@
 #include <iomanip>
 #include <map>
 #include <sstream>
+#include <fstream>
 #include <vector>
 
 #include <nvrtc.h>
@@ -427,8 +428,243 @@ static std::string final_word_expr(const std::array<std::string, 5> &v, int end_
     return v[src];
 }
 
+
+static std::string build_fused_kernel_src_ilp(
+        const std::vector<CompiledBranch> &branches,
+        u32 thread_per_block,
+        u32 ilp,
+        int final_end_round,
+        bool need_h0, bool need_h1, bool need_h2, bool need_h3, bool need_h4,
+        bool use_early_reject,
+        bool use_direct_a75,
+        u32 target_a75) {
+    std::stringstream ss;
+    ss << R"(
+typedef unsigned int u32;
+
+extern "C" {
+__constant__ u32 chunk_buffer[2][216];
+}
+
+__device__ __forceinline__ u32 rotl32(u32 x, int n) {
+    return __funnelshift_l(x, x, n);
+}
+
+__device__ __forceinline__ u32 sha1_ch(u32 b, u32 c, u32 d) {
+#if __CUDA_ARCH__ >= 500
+    u32 r;
+    asm("lop3.b32 %0, %1, %2, %3, 0xCA;" : "=r"(r) : "r"(b), "r"(c), "r"(d));
+    return r;
+#else
+    return d ^ (b & (c ^ d));
+#endif
+}
+
+__device__ __forceinline__ u32 sha1_parity(u32 b, u32 c, u32 d) {
+#if __CUDA_ARCH__ >= 500
+    u32 r;
+    asm("lop3.b32 %0, %1, %2, %3, 0x96;" : "=r"(r) : "r"(b), "r"(c), "r"(d));
+    return r;
+#else
+    return b ^ c ^ d;
+#endif
+}
+
+__device__ __forceinline__ u32 sha1_maj(u32 b, u32 c, u32 d) {
+#if __CUDA_ARCH__ >= 500
+    u32 r;
+    asm("lop3.b32 %0, %1, %2, %3, 0xE8;" : "=r"(r) : "r"(b), "r"(c), "r"(d));
+    return r;
+#else
+    return (b & c) | (b & d) | (c & d);
+#endif
+}
+
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 13 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+#pragma enable_smem_spilling
+#endif
+
+extern "C" __global__ __launch_bounds__()" << thread_per_block << R"()
+void fused_sha1_pattern(
+        u32 t0, u32 a1, u32 const_r1, u32 slot, u32 * __restrict__ result) {
+    const u32 base_idx = (blockIdx.x * blockDim.x + threadIdx.x) * )" << ilp << R"(u;
+    const u32 * __restrict__ cb = chunk_buffer[slot];
+
+    // Shared constant chunk-0 schedule words (only slot 1 depends on timestamp).
+    u32 ws[16];
+    #pragma unroll
+    for (int i = 0; i < 16; i++)
+        ws[i] = cb[i];
+)";
+
+    for (u32 k = 0; k < ilp; k++) {
+        ss << "    const u32 idx_" << k << " = base_idx + " << k << "u;\n";
+        ss << "    const u32 w1_" << k << " = t0 - idx_" << k << ";\n";
+        ss << "    u32 w_" << k << "[16];\n";
+        ss << "    w_" << k << "[1] = w1_" << k << ";\n";
+        ss << "    u32 a_" << k << " = const_r1 + w1_" << k << ";\n";
+        ss << "    u32 b_" << k << " = a1;\n";
+        ss << "    u32 c_" << k << " = 0x59D148C0u;\n";
+        ss << "    u32 d_" << k << " = 0x7BF36AE2u;\n";
+        ss << "    u32 e_" << k << " = 0x98BADCFEu;\n";
+    }
+
+    std::vector<std::array<std::string, 5>> vs(ilp);
+    for (u32 k = 0; k < ilp; k++) {
+        std::string ks = std::to_string(k);
+        vs[k] = {"a_" + ks, "b_" + ks, "c_" + ks, "d_" + ks, "e_" + ks};
+    }
+
+    std::array<bool, 16> is_var = {};
+    is_var[1] = true;
+
+    const int main_end = use_early_reject ? 75 : final_end_round;
+    const bool skip_main_rot = !use_early_reject && (final_end_round <= 76);
+
+    auto round_consts = [](int i, const char *&f_fn, const char *&k_hex) {
+        if (i < 20)      { f_fn = "sha1_ch";     k_hex = "0x5A827999u"; }
+        else if (i < 40) { f_fn = "sha1_parity"; k_hex = "0x6ED9EBA1u"; }
+        else if (i < 60) { f_fn = "sha1_maj";    k_hex = "0x8F1BBCDCu"; }
+        else             { f_fn = "sha1_parity"; k_hex = "0xCA62C1D6u"; }
+    };
+
+    auto slot_name = [&](u32 lane, int slot_i) -> std::string {
+        if (is_var[slot_i]) return "w_" + std::to_string(lane) + "[" + std::to_string(slot_i) + "]";
+        return "ws[" + std::to_string(slot_i) + "]";
+    };
+
+    // Interleaved rounds 2..main_end (round-major to expose ILP across lanes).
+    for (int i = 2; i <= main_end; i++) {
+        const char *f_fn, *k_hex;
+        round_consts(i, f_fn, k_hex);
+
+        if (i >= 16) {
+            const int i0 = i & 15;
+            const int i3 = (i - 3) & 15;
+            const int i8 = (i - 8) & 15;
+            const int i14 = (i - 14) & 15;
+            const int ext_idx = precomputed_chunk0_ext_idx(i);
+            if (ext_idx >= 0) {
+                is_var[i0] = false;
+                ss << "    ws[" << i0 << "] = cb[" << (208 + ext_idx) << "];\n";
+            } else if (!is_var[i0] && !is_var[i3] && !is_var[i8] && !is_var[i14]) {
+                ss << "    ws[" << i0 << "] = rotl32(sha1_parity(ws[" << i3 << "], ws[" << i8
+                   << "], ws[" << i14 << "]) ^ ws[" << i0 << "], 1);\n";
+            } else {
+                for (u32 k = 0; k < ilp; k++) {
+                    ss << "    w_" << k << "[" << i0 << "] = rotl32(sha1_parity("
+                       << slot_name(k, i3) << ", " << slot_name(k, i8) << ", "
+                       << slot_name(k, i14) << ") ^ " << slot_name(k, i0) << ", 1);\n";
+                }
+                is_var[i0] = true;
+            }
+        }
+
+        const int w_slot = (i < 16) ? i : (i & 15);
+        for (u32 k = 0; k < ilp; k++) {
+            const std::string w_expr = slot_name(k, w_slot);
+            ss << "    " << vs[k][4] << " += rotl32(" << vs[k][0] << ", 5) + "
+               << f_fn << "(" << vs[k][1] << ", " << vs[k][2] << ", " << vs[k][3] << ") + "
+               << k_hex << " + " << w_expr << ";\n";
+        }
+        if (!(skip_main_rot && i == main_end)) {
+            for (u32 k = 0; k < ilp; k++) {
+                ss << "    " << vs[k][1] << " = rotl32(" << vs[k][1] << ", 30);\n";
+            }
+        }
+        for (u32 k = 0; k < ilp; k++) {
+            vs[k] = {vs[k][4], vs[k][0], vs[k][1], vs[k][2], vs[k][3]};
+        }
+    }
+
+    // Per-lane check & optional rare tail rounds (76..final_end_round).
+    for (u32 k = 0; k < ilp; k++) {
+        ss << "    {\n";
+        if (use_early_reject) {
+            if (use_direct_a75) {
+                ss << "        if (" << vs[k][0] << " == " << hex_u32(target_a75) << ") {\n";
+            } else {
+                ss << "        u32 h4 = rotl32(" << vs[k][0] << ", 30) + 0xC3D2E1F0u;\n";
+                ss << "        if (";
+                for (size_t i = 0; i < branches.size(); i++) {
+                    if (i > 0) ss << " || ";
+                    ss << "(" << branches[i].h4_guard << ")";
+                }
+                ss << ") {\n";
+            }
+
+            // Copy schedule slots locally so a hit on one lane never mutates shared ws[].
+            std::array<std::string, 5> vk = vs[k];
+            std::array<bool, 16> local_var = is_var;
+            const bool skip_last_rot = (final_end_round <= 76);
+            for (int i = 76; i <= final_end_round; i++) {
+                const char *f_fn, *k_hex;
+                round_consts(i, f_fn, k_hex);
+                const int i0 = i & 15;
+                const int i3 = (i - 3) & 15;
+                const int i8 = (i - 8) & 15;
+                const int i14 = (i - 14) & 15;
+                auto lslot = [&](int s_i) -> std::string {
+                    return local_var[s_i]
+                        ? ("w_" + std::to_string(k) + "[" + std::to_string(s_i) + "]")
+                        : ("ws[" + std::to_string(s_i) + "]");
+                };
+                ss << "            w_" << k << "[" << i0 << "] = rotl32(sha1_parity("
+                   << lslot(i3) << ", " << lslot(i8) << ", " << lslot(i14)
+                   << ") ^ " << lslot(i0) << ", 1);\n";
+                local_var[i0] = true;
+                ss << "            " << vk[4] << " += rotl32(" << vk[0] << ", 5) + "
+                   << f_fn << "(" << vk[1] << ", " << vk[2] << ", " << vk[3] << ") + "
+                   << k_hex << " + w_" << k << "[" << i0 << "];\n";
+                if (!(skip_last_rot && i == final_end_round))
+                    ss << "            " << vk[1] << " = rotl32(" << vk[1] << ", 30);\n";
+                vk = {vk[4], vk[0], vk[1], vk[2], vk[3]};
+            }
+
+            if (need_h0) ss << "            u32 h0 = " << final_word_expr(vk, final_end_round, 0) << " + 0x67452301u;\n";
+            if (need_h1) ss << "            u32 h1 = " << final_word_expr(vk, final_end_round, 1) << " + 0xEFCDAB89u;\n";
+            if (need_h2) ss << "            u32 h2 = " << final_word_expr(vk, final_end_round, 2) << " + 0x98BADCFEu;\n";
+            if (need_h3) ss << "            u32 h3 = " << final_word_expr(vk, final_end_round, 3) << " + 0x10325476u;\n";
+
+            if (use_direct_a75) {
+                if (branches[0].rest_expr.empty())
+                    ss << "            atomicMin(result, idx_" << k << ");\n";
+                else
+                    ss << "            if (" << branches[0].rest_expr << ") atomicMin(result, idx_" << k << ");\n";
+            } else {
+                ss << "            if (";
+                for (size_t i = 0; i < branches.size(); i++) {
+                    if (i > 0) ss << " || ";
+                    ss << "(" << branches[i].full_expr << ")";
+                }
+                ss << ") atomicMin(result, idx_" << k << ");\n";
+            }
+            ss << "        }\n";
+        } else if (final_end_round == 75 && use_direct_a75) {
+            ss << "        if (" << vs[k][0] << " == " << hex_u32(target_a75)
+               << ") atomicMin(result, idx_" << k << ");\n";
+        } else {
+            if (need_h0) ss << "        u32 h0 = " << final_word_expr(vs[k], final_end_round, 0) << " + 0x67452301u;\n";
+            if (need_h1) ss << "        u32 h1 = " << final_word_expr(vs[k], final_end_round, 1) << " + 0xEFCDAB89u;\n";
+            if (need_h2) ss << "        u32 h2 = " << final_word_expr(vs[k], final_end_round, 2) << " + 0x98BADCFEu;\n";
+            if (need_h3) ss << "        u32 h3 = " << final_word_expr(vs[k], final_end_round, 3) << " + 0x10325476u;\n";
+            if (need_h4) ss << "        u32 h4 = " << final_word_expr(vs[k], final_end_round, 4) << " + 0xC3D2E1F0u;\n";
+            ss << "        if (";
+            for (size_t i = 0; i < branches.size(); i++) {
+                if (i > 0) ss << " || ";
+                ss << "(" << branches[i].full_expr << ")";
+            }
+            ss << ") atomicMin(result, idx_" << k << ");\n";
+        }
+        ss << "    }\n";
+    }
+
+    ss << "}\n";
+    return ss.str();
+}
+
 static std::string build_fused_kernel_src(
-        const std::string &input, u32 n_chunk, u32 thread_per_block) {
+        const std::string &input, u32 n_chunk, u32 thread_per_block, u32 ilp) {
     u32 used_words = 0;
     std::string buffer = input + "|";
     std::vector<CompiledBranch> branches;
@@ -470,6 +706,13 @@ static std::string build_fused_kernel_src(
     const u32 target_a75 = use_direct_a75
         ? rotl32_host(branches[0].exact_h4_val - 0xC3D2E1F0u, 2u)
         : 0u;
+
+    if (single_chunk && ilp > 1) {
+        return build_fused_kernel_src_ilp(
+            branches, thread_per_block, ilp, final_end_round,
+            need_h0, need_h1, need_h2, need_h3, need_h4,
+            use_early_reject, use_direct_a75, target_a75);
+    }
 
     std::stringstream ss;
     ss << R"(
@@ -663,7 +906,7 @@ void CudaManager::load_patterns(const std::string &input) {
 }
 
 void CudaManager::compile_fused_kernel(u32 n_chunk) {
-    auto cuda_src = build_fused_kernel_src(pattern_, n_chunk, thread_per_block_);
+    auto cuda_src = build_fused_kernel_src(pattern_, n_chunk, thread_per_block_, ilp_);
     if (cuda_src.empty())
         throw std::runtime_error("invalid pattern: " + pattern_);
 
@@ -701,6 +944,16 @@ void CudaManager::compile_fused_kernel(u32 n_chunk) {
     std::vector<char> ptx(ptx_size);
     NVRTC_CALL(nvrtcGetPTX, prog, ptx.data());
     NVRTC_CALL(nvrtcDestroyProgram, &prog);
+
+    if (!dump_ptx_path_.empty()) {
+        std::ofstream ofs(dump_ptx_path_, std::ios::binary | std::ios::trunc);
+        if (ofs) {
+            ofs.write(ptx.data(), static_cast<std::streamsize>(ptx.size() > 0 && ptx.back() == '\0' ? ptx.size() - 1 : ptx.size()));
+            fprintf(stderr, "Dumped PTX (%zu bytes) to %s\n", ptx.size(), dump_ptx_path_.c_str());
+        } else {
+            fprintf(stderr, "Warning: failed to write PTX to %s\n", dump_ptx_path_.c_str());
+        }
+    }
 
     CU_CALL(cuModuleLoadData, &cu_module, ptx.data());
     CU_CALL(cuModuleGetFunction, &cu_kernel, cu_module, "fused_sha1_pattern");

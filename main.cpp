@@ -33,6 +33,8 @@ struct Config {
     unsigned long thread_per_block;
     unsigned long gpg_thread;
     unsigned long base_time;
+    unsigned long ilp;
+    std::string dump_ptx;
     bool batch_mode;
 };
 
@@ -137,16 +139,21 @@ int _main(const Config &conf) {
     umask(0077);
 
     const unsigned long thread_per_block = conf.thread_per_block;
+    const unsigned long ilp = conf.ilp;
     const unsigned long time_offset = conf.time_offset;
-    const unsigned long num_block = time_offset / thread_per_block;
+    const unsigned long num_block = time_offset / (thread_per_block * ilp);
     const unsigned long long batch_hashes =
         static_cast<unsigned long long>(num_block) *
-        static_cast<unsigned long long>(thread_per_block);
+        static_cast<unsigned long long>(thread_per_block) *
+        static_cast<unsigned long long>(ilp);
 
     GPGWorker key_worker(conf.gpg_thread, conf.algorithm);
     CudaManager manager(static_cast<int>(num_block),
                         static_cast<int>(thread_per_block),
                         conf.base_time);
+    manager.set_ilp(static_cast<u32>(ilp));
+    if (!conf.dump_ptx.empty())
+        manager.set_dump_ptx(conf.dump_ptx);
     manager.load_patterns(conf.pattern);
     const double hit_prob = manager.pattern_probability();
     constexpr double LN_100 = 4.60517018598809136804;
@@ -257,6 +264,11 @@ void print_help(std::map<std::string, std::string> arg_map) {
     printf("  -j, --gpg-thread <N>        "
            "Number of threads to generate keys [default: %s]\n",
            "# of CPUs");
+    printf("  -i, --ilp <1|2|4>           "
+           "Hashes interleaved per thread (single-chunk, e.g. ed25519) [default: %s]\n",
+           arg_map["ilp"].c_str());
+    printf("  -p, --dump-ptx <file>       "
+           "Write compiled NVRTC PTX to file for SASS/ptxas inspection\n");
     printf("  -m, --batch-mode <Y/N>      "
            "Continue to generate keys even if a match is found [default: %s]\n",
            "N");
@@ -270,6 +282,8 @@ int main(int argc, char* argv[]) {
         { "b", "base-time" },
         { "t", "time-offset" },
         { "w", "thread-per-block" },
+        { "i", "ilp" },
+        { "p", "dump-ptx" },
         { "j", "gpg-thread" },
         { "m", "batch-mode" },
     };
@@ -280,6 +294,8 @@ int main(int argc, char* argv[]) {
     arg_map_default["base-time"] = std::to_string(time(NULL));
     arg_map_default["time-offset"] = "15552000";
     arg_map_default["thread-per-block"] = "512";
+    arg_map_default["ilp"] = "1";
+    arg_map_default["dump-ptx"] = "";
     arg_map_default["gpg-thread"] = std::to_string(std::max(get_nprocs(), 1));
     arg_map_default["batch-mode"] = "N";
 
@@ -332,6 +348,12 @@ int main(int argc, char* argv[]) {
         config.base_time = std::stoul(arg_map.at("base-time"));
         config.time_offset = std::stoul(arg_map.at("time-offset"));
         config.thread_per_block = std::stoul(arg_map.at("thread-per-block"));
+        config.ilp = std::stoul(arg_map.at("ilp"));
+        if (config.ilp != 1 && config.ilp != 2 && config.ilp != 4) {
+            fprintf(stderr, "Invalid --ilp value: %lu (supported: 1, 2, 4)\n", config.ilp);
+            return EXIT_FAILURE;
+        }
+        config.dump_ptx = arg_map.at("dump-ptx");
         config.gpg_thread = std::stoul(arg_map.at("gpg-thread"));
         config.batch_mode = arg_map.at("batch-mode")[0] == 'Y' ||
                             arg_map.at("batch-mode")[0] == 'y';
