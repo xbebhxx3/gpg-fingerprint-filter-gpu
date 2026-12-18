@@ -12,6 +12,7 @@ private:
 
     std::deque<T> stack;
     size_type max_size;
+    bool stopped = false;
 
     mutable std::mutex mutex;
     std::condition_variable cond_var_push;
@@ -28,7 +29,9 @@ public:
         T instance(std::forward<Args>(args)...);
 
         std::unique_lock<std::mutex> lock(mutex);
-        cond_var_push.wait(lock, [this]{ return stack.size() < max_size; });
+        cond_var_push.wait(lock, [this]{ return stopped || stack.size() < max_size; });
+        if (stopped)
+            return;
 
         stack.emplace_back(std::move(instance));
 
@@ -49,13 +52,9 @@ public:
         return ret;
     }
 
-    bool empty() const {
+    void stop() {
         std::lock_guard<std::mutex> lock(mutex);
-        return stack.empty();
-    }
-
-    void clear() {
-        std::lock_guard<std::mutex> lock(mutex);
+        stopped = true;
         stack.clear();
         cond_var_push.notify_all();
     }

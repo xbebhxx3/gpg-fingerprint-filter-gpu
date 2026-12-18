@@ -239,7 +239,7 @@ GPGKey GPGWorker::recv_key() {
 void GPGWorker::shutdown() {
     shutdown_flag = true;
 
-    key_stack.clear();
+    key_stack.stop();
 
     for (auto &t: threads)
         t.join();

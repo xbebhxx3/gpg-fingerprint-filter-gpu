@@ -4,6 +4,7 @@
 #include <vector>
 #include <thread>
 
+#include <atomic>
 #include <cstdint>
 
 #include <gcrypt.h>
@@ -40,7 +41,7 @@ public:
 
 class GPGWorker {
 private:
-    bool shutdown_flag = false;
+    std::atomic<bool> shutdown_flag{false};
     std::string algorithm;
     std::deque<std::thread> threads;
     SafeStack<GPGKey> key_stack;

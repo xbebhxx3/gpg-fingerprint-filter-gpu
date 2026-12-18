@@ -24,6 +24,7 @@ private:
     u32 base_time_;
 
     std::string pattern_;
+    double pattern_prob_ = 1.0;
     u32 compiled_n_chunk_ = 0;
 
     CUcontext cu_context = nullptr;
@@ -55,6 +56,7 @@ public:
     u32 finish_slot(int slot);
     bool is_pending(int slot) const { return slot_pending_[slot]; }
     int num_streams() const { return NUM_STREAMS; }
+    double pattern_probability() const { return pattern_prob_; }
 };
 
 const char *cuGetErrorName_wrapper(CUresult);

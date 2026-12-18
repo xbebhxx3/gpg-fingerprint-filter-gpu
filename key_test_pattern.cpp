@@ -1,7 +1,9 @@
 #include "key_test.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <iomanip>
 #include <map>
@@ -17,7 +19,7 @@ static std::string hex_u32(u32 v) {
     return ss.str();
 }
 
-static std::string compile_single_pattern(const std::string &pattern, u32 &used_words) {
+static std::string compile_single_pattern(const std::string &pattern, u32 &used_words, double &pat_prob) {
     std::vector<int> tmp_out;
     std::map<char, int> symbol_map;
 
@@ -88,8 +90,11 @@ static std::string compile_single_pattern(const std::string &pattern, u32 &used_
     u32 lit_val[5] = {};
     std::map<int, std::vector<int>> eq_groups;
 
+    int constraints = 0;
     for (size_t i = 0; i < tmp_out.size(); i++) {
         const int item = tmp_out[i];
+        if (item != static_cast<int>(i))
+            constraints++;
         const int pos = static_cast<int>(i) + offset;
         const int word = pos >> 3;
         const int nibble = pos & 7;
@@ -159,6 +164,7 @@ static std::string compile_single_pattern(const std::string &pattern, u32 &used_
         }
     }
 
+    pat_prob = std::pow(16.0, -constraints);
     if (clauses.empty())
         return "1";
 
@@ -171,7 +177,66 @@ static std::string compile_single_pattern(const std::string &pattern, u32 &used_
     return ss.str();
 }
 
-static std::string build_fused_kernel_src(const std::string &input, u32 n_chunk) {
+// Emits unrolled SHA-1 rounds [start_i, end_i] using cyclic register naming (zero MOVs).
+static std::array<std::string, 5> emit_sha1_rounds(
+        std::stringstream &ss, int start_i, int end_i) {
+    std::array<std::string, 5> v = {"a", "b", "c", "d", "e"};
+
+    for (int i = start_i; i <= end_i; i++) {
+        const char *f_fn;
+        const char *k_hex;
+        if (i < 20) {
+            f_fn = "sha1_ch";
+            k_hex = "0x5A827999u";
+        } else if (i < 40) {
+            f_fn = "sha1_parity";
+            k_hex = "0x6ED9EBA1u";
+        } else if (i < 60) {
+            f_fn = "sha1_maj";
+            k_hex = "0x8F1BBCDCu";
+        } else {
+            f_fn = "sha1_parity";
+            k_hex = "0xCA62C1D6u";
+        }
+
+        if (i < 16) {
+            ss << "    " << v[4] << " += rotl32(" << v[0] << ", 5) + "
+               << f_fn << "(" << v[1] << ", " << v[2] << ", " << v[3] << ") + "
+               << k_hex << " + w[" << i << "];\n";
+        } else {
+            const int i0 = i & 15;
+            const int i3 = (i - 3) & 15;
+            const int i8 = (i - 8) & 15;
+            const int i14 = (i - 14) & 15;
+            ss << "    w[" << i0 << "] = rotl32(w[" << i3 << "] ^ w[" << i8
+               << "] ^ w[" << i14 << "] ^ w[" << i0 << "], 1);\n";
+            ss << "    " << v[4] << " += rotl32(" << v[0] << ", 5) + "
+               << f_fn << "(" << v[1] << ", " << v[2] << ", " << v[3] << ") + "
+               << k_hex << " + w[" << i0 << "];\n";
+        }
+
+        // Skip rotating v[1] on the final round if no subsequent round reads it.
+        if (i < end_i || end_i >= 77) {
+            ss << "    " << v[1] << " = rotl32(" << v[1] << ", 30);\n";
+        }
+
+        // Rotate variable names right by 1: (a,b,c,d,e) -> (e,a,b,c,d).
+        v = {v[4], v[0], v[1], v[2], v[3]};
+    }
+
+    return v;
+}
+
+static std::string final_word_expr(const std::array<std::string, 5> &v, int end_i, int w) {
+    const int skip = 79 - end_i;
+    const int src = w - skip;
+    if (w >= 2 && src <= 1)
+        return "rotl32(" + v[src] + ", 30)";
+    return v[src];
+}
+
+static std::string build_fused_kernel_src(
+        const std::string &input, u32 n_chunk, u32 thread_per_block) {
     u32 used_words = 0;
     std::string buffer = input + "|";
     std::vector<std::string> branches;
@@ -180,7 +245,8 @@ static std::string build_fused_kernel_src(const std::string &input, u32 n_chunk)
     while ((pos = buffer.find('|')) != std::string::npos) {
         std::string pat = buffer.substr(0, pos);
         buffer.erase(0, pos + 1);
-        std::string code = compile_single_pattern(pat, used_words);
+        double pat_prob = 0.0;
+        std::string code = compile_single_pattern(pat, used_words, pat_prob);
         if (code.empty())
             return "";
         branches.push_back(std::move(code));
@@ -189,11 +255,21 @@ static std::string build_fused_kernel_src(const std::string &input, u32 n_chunk)
     if (branches.empty())
         return "";
 
+    // Truncate final SHA-1 chunk to the minimum round needed for the lowest inspected word.
+    int final_end_round = 75;
+    if (used_words & 0x01u)      final_end_round = 79;
+    else if (used_words & 0x02u) final_end_round = 78;
+    else if (used_words & 0x04u) final_end_round = 77;
+    else if (used_words & 0x08u) final_end_round = 76;
+    else                         final_end_round = 75;
+
     std::stringstream ss;
     ss << R"(
 typedef unsigned int u32;
 
+extern "C" {
 __constant__ u32 chunk_buffer[2][208];
+}
 
 __device__ __forceinline__ u32 rotl32(u32 x, int n) {
     return __funnelshift_l(x, x, n);
@@ -229,50 +305,12 @@ __device__ __forceinline__ u32 sha1_maj(u32 b, u32 c, u32 d) {
 #endif
 }
 
-#define SHA1_STEP(f, k, wi) do { \
-    u32 _t = rotl32(a, 5) + (f) + e + (k) + (wi); \
-    e = d; d = c; c = rotl32(b, 30); b = a; a = _t; \
-} while (0)
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 13 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+#pragma enable_smem_spilling
+#endif
 
-#define SHA1_W(i) (w[(i) & 15] = rotl32(w[((i) - 3) & 15] ^ w[((i) - 8) & 15] ^ w[((i) - 14) & 15] ^ w[(i) & 15], 1))
-
-__device__ __forceinline__ void sha1_rounds_from2(u32 w[16], u32 &a, u32 &b, u32 &c, u32 &d, u32 &e) {
-    #pragma unroll
-    for (int i = 2; i < 16; i++)
-        SHA1_STEP(sha1_ch(b, c, d), 0x5A827999u, w[i]);
-    #pragma unroll
-    for (int i = 16; i < 20; i++)
-        SHA1_STEP(sha1_ch(b, c, d), 0x5A827999u, SHA1_W(i));
-    #pragma unroll
-    for (int i = 20; i < 40; i++)
-        SHA1_STEP(sha1_parity(b, c, d), 0x6ED9EBA1u, SHA1_W(i));
-    #pragma unroll
-    for (int i = 40; i < 60; i++)
-        SHA1_STEP(sha1_maj(b, c, d), 0x8F1BBCDCu, SHA1_W(i));
-    #pragma unroll
-    for (int i = 60; i < 80; i++)
-        SHA1_STEP(sha1_parity(b, c, d), 0xCA62C1D6u, SHA1_W(i));
-}
-
-__device__ __forceinline__ void sha1_rounds_full(u32 w[16], u32 &a, u32 &b, u32 &c, u32 &d, u32 &e) {
-    #pragma unroll
-    for (int i = 0; i < 16; i++)
-        SHA1_STEP(sha1_ch(b, c, d), 0x5A827999u, w[i]);
-    #pragma unroll
-    for (int i = 16; i < 20; i++)
-        SHA1_STEP(sha1_ch(b, c, d), 0x5A827999u, SHA1_W(i));
-    #pragma unroll
-    for (int i = 20; i < 40; i++)
-        SHA1_STEP(sha1_parity(b, c, d), 0x6ED9EBA1u, SHA1_W(i));
-    #pragma unroll
-    for (int i = 40; i < 60; i++)
-        SHA1_STEP(sha1_maj(b, c, d), 0x8F1BBCDCu, SHA1_W(i));
-    #pragma unroll
-    for (int i = 60; i < 80; i++)
-        SHA1_STEP(sha1_parity(b, c, d), 0xCA62C1D6u, SHA1_W(i));
-}
-
-extern "C" __global__ void fused_sha1_pattern(
+extern "C" __global__ __launch_bounds__()" << thread_per_block << R"()
+void fused_sha1_pattern(
         u32 t0, u32 a1, u32 const_r1, u32 slot, u32 * __restrict__ result) {
     const u32 index = blockIdx.x * blockDim.x + threadIdx.x;
     const u32 w1 = t0 - index;
@@ -290,8 +328,6 @@ extern "C" __global__ void fused_sha1_pattern(
     u32 c = 0x59D148C0u;
     u32 d = 0x7BF36AE2u;
     u32 e = 0x98BADCFEu;
-
-    sha1_rounds_from2(w, a, b, c, d, e);
 )";
 
     const bool single_chunk = (n_chunk == 1);
@@ -301,23 +337,35 @@ extern "C" __global__ void fused_sha1_pattern(
     const bool need_h3 = (used_words & 0x08u) != 0;
     const bool need_h4 = (used_words & 0x10u) != 0;
 
-    if (!single_chunk || need_h0) ss << "    u32 h0 = a + 0x67452301u;\n";
-    if (!single_chunk || need_h1) ss << "    u32 h1 = b + 0xEFCDAB89u;\n";
-    if (!single_chunk || need_h2) ss << "    u32 h2 = c + 0x98BADCFEu;\n";
-    if (!single_chunk || need_h3) ss << "    u32 h3 = d + 0x10325476u;\n";
-    if (!single_chunk || need_h4) ss << "    u32 h4 = e + 0xC3D2E1F0u;\n";
+    const int chunk0_end = single_chunk ? final_end_round : 79;
+    auto v0 = emit_sha1_rounds(ss, 2, chunk0_end);
 
-    for (u32 ch = 1; ch < n_chunk; ch++) {
-        const bool last = (ch + 1 == n_chunk);
-        ss << "\n    #pragma unroll\n"
-           << "    for (int i = 0; i < 16; i++) w[i] = cb[" << (ch * 16) << " + i];\n"
-           << "    a = h0; b = h1; c = h2; d = h3; e = h4;\n"
-           << "    sha1_rounds_full(w, a, b, c, d, e);\n";
-        if (!last || need_h0) ss << "    h0 += a;\n";
-        if (!last || need_h1) ss << "    h1 += b;\n";
-        if (!last || need_h2) ss << "    h2 += c;\n";
-        if (!last || need_h3) ss << "    h3 += d;\n";
-        if (!last || need_h4) ss << "    h4 += e;\n";
+    if (single_chunk) {
+        if (need_h0) ss << "    u32 h0 = " << final_word_expr(v0, chunk0_end, 0) << " + 0x67452301u;\n";
+        if (need_h1) ss << "    u32 h1 = " << final_word_expr(v0, chunk0_end, 1) << " + 0xEFCDAB89u;\n";
+        if (need_h2) ss << "    u32 h2 = " << final_word_expr(v0, chunk0_end, 2) << " + 0x98BADCFEu;\n";
+        if (need_h3) ss << "    u32 h3 = " << final_word_expr(v0, chunk0_end, 3) << " + 0x10325476u;\n";
+        if (need_h4) ss << "    u32 h4 = " << final_word_expr(v0, chunk0_end, 4) << " + 0xC3D2E1F0u;\n";
+    } else {
+        ss << "    u32 h0 = " << v0[0] << " + 0x67452301u;\n"
+           << "    u32 h1 = " << v0[1] << " + 0xEFCDAB89u;\n"
+           << "    u32 h2 = " << v0[2] << " + 0x98BADCFEu;\n"
+           << "    u32 h3 = " << v0[3] << " + 0x10325476u;\n"
+           << "    u32 h4 = " << v0[4] << " + 0xC3D2E1F0u;\n";
+
+        for (u32 ch = 1; ch < n_chunk; ch++) {
+            const bool last = (ch + 1 == n_chunk);
+            const int end_r = last ? final_end_round : 79;
+            ss << "\n    #pragma unroll\n"
+               << "    for (int i = 0; i < 16; i++) w[i] = cb[" << (ch * 16) << " + i];\n"
+               << "    a = h0; b = h1; c = h2; d = h3; e = h4;\n";
+            auto vc = emit_sha1_rounds(ss, 0, end_r);
+            if (!last || need_h0) ss << "    h0 += " << final_word_expr(vc, end_r, 0) << ";\n";
+            if (!last || need_h1) ss << "    h1 += " << final_word_expr(vc, end_r, 1) << ";\n";
+            if (!last || need_h2) ss << "    h2 += " << final_word_expr(vc, end_r, 2) << ";\n";
+            if (!last || need_h3) ss << "    h3 += " << final_word_expr(vc, end_r, 3) << ";\n";
+            if (!last || need_h4) ss << "    h4 += " << final_word_expr(vc, end_r, 4) << ";\n";
+        }
     }
 
     ss << "\n    if (";
@@ -331,13 +379,30 @@ extern "C" __global__ void fused_sha1_pattern(
     return ss.str();
 }
 
+static double compute_pattern_probability(const std::string &input) {
+    double total_prob = 0.0;
+    std::string buffer = input + "|";
+    size_t pos;
+    u32 dummy_words = 0;
+    while ((pos = buffer.find('|')) != std::string::npos) {
+        std::string pat = buffer.substr(0, pos);
+        buffer.erase(0, pos + 1);
+        double pat_prob = 0.0;
+        if (compile_single_pattern(pat, dummy_words, pat_prob).empty())
+            return 0.0;
+        total_prob += pat_prob;
+    }
+    return std::min(total_prob, 1.0);
+}
+
 void CudaManager::load_patterns(const std::string &input) {
     pattern_ = input;
+    pattern_prob_ = compute_pattern_probability(input);
     compiled_n_chunk_ = 0;
 }
 
 void CudaManager::compile_fused_kernel(u32 n_chunk) {
-    auto cuda_src = build_fused_kernel_src(pattern_, n_chunk);
+    auto cuda_src = build_fused_kernel_src(pattern_, n_chunk, thread_per_block_);
     if (cuda_src.empty())
         throw std::runtime_error("invalid pattern: " + pattern_);
 

@@ -1,4 +1,5 @@
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -34,6 +35,33 @@ struct Config {
     bool batch_mode;
 };
 
+static std::string format_rate(double hps) {
+    const char *units[] = { "H/s", "kH/s", "MH/s", "GH/s", "TH/s" };
+    int u = 0;
+    while (hps >= 1000.0 && u < 4) {
+        hps /= 1000.0;
+        u++;
+    }
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%.2f %s", hps, units[u]);
+    return buf;
+}
+
+static std::string format_duration(double sec) {
+    if (!std::isfinite(sec) || sec > 1e12)
+        return ">30ky";
+    char buf[64];
+    if (sec < 60.0)
+        snprintf(buf, sizeof(buf), "%.1fs", sec);
+    else if (sec < 3600.0)
+        snprintf(buf, sizeof(buf), "%.1fm", sec / 60.0);
+    else if (sec < 86400.0)
+        snprintf(buf, sizeof(buf), "%.1fh", sec / 3600.0);
+    else
+        snprintf(buf, sizeof(buf), "%.1fd", sec / 86400.0);
+    return buf;
+}
+
 static void save_found_key(const Config &conf, GPGKey &key, u32 result_time) {
     key.set_creation_time(result_time);
     auto packet = key.load_seckey_packet();
@@ -67,6 +95,8 @@ int _main(const Config &conf) {
                         static_cast<int>(thread_per_block),
                         conf.base_time);
     manager.load_patterns(conf.pattern);
+    const double hit_prob = manager.pattern_probability();
+    constexpr double LN_100 = 4.60517018598809136804;
 
     std::unique_ptr<GPGKey> inflight[2];
     int slot = 0;
@@ -101,9 +131,17 @@ int _main(const Config &conf) {
             inflight[prev].reset();
 
             auto t1 = std::chrono::steady_clock::now();
-            if (std::chrono::duration<double>(t1 - last_print).count() >= 0.25) {
+            if (std::chrono::duration<double>(t1 - last_print).count() >= 1.0) {
                 double elapsed = std::chrono::duration<double>(t1 - t0).count();
-                printf("\rSpeed: %.4lf hashes / sec", count / elapsed);
+                double speed = count / elapsed;
+                double cum_hit_pct = -std::expm1(-hit_prob * static_cast<double>(count)) * 100.0;
+                double avg_sec = (hit_prob > 0.0 && speed > 0.0) ? (1.0 / (hit_prob * speed)) : INFINITY;
+                double p99_sec = avg_sec * LN_100;
+                printf("\rSpeed: %s | HitP: %.2f%% | Avg: %s | P99: %s   ",
+                       format_rate(speed).c_str(),
+                       cum_hit_pct,
+                       format_duration(avg_sec).c_str(),
+                       format_duration(p99_sec).c_str());
                 fflush(stdout);
                 last_print = t1;
             }
