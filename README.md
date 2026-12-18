@@ -1,25 +1,37 @@
-## gpg-fingerprint-filter-gpu
+## gpg-fingerprint-filter-gpu — Faster! Even Faster!
 
-Generate an OpenPGP key whose fingerprint matches a specific pattern.
+Generate an OpenPGP key whose fingerprint matches a specific pattern — nearly **2× faster** than upstream on `ed25519`.
 
-CUDA-powered with a fused single-kernel SHA-1 + word-level pattern matcher, `LOP3.LUT` / `SHF.L` PTX intrinsics, round 0/1 CPU precomputation, final-chunk round truncation (`r75`–`r79`), cyclic register naming, and double-buffered asynchronous CUDA streams.
+Key optimizations:
+* **Fused single NVRTC kernel** (eliminates intermediate `h[0..4]` VRAM round-trips and cuts kernel launches to 1 per key).
+* **Self-contained lock-free `ed25519_fast`** (bypasses `libgcrypt` global RNG locks and S-expression overhead, zero per-key heap allocations).
+* **SHA-1 micro-optimizations**: CPU precomputation of Round 0/1 and 8 constant chunk-0 expanded words (`w[16,18,19,21,22,24,27,30]`), `lop3.b32` & `__funnelshift_l` PTX intrinsics, cyclic register naming, final-chunk tail truncation (`r75`–`r79`), Round-75 early-reject, and compile-time `target_a75` literal inversion.
+* **Word-level pattern compiler** with zero-overhead lightweight character classes (`[...]`) and exact probability tracking.
+* **Double-buffered asynchronous CUDA streams** overlapping CPU preparation, H2D/DtoH transfers, and kernel execution.
+
+### Benchmark Comparison
+
+Tested on **NVIDIA GeForce RTX 4060 Laptop GPU** (`sm_89`), `-a ed25519 'ffffffffffff'`:
+
+| Version | `-t 15552000` (default) | `-t 100000000` | Speedup (default) |
+| :--- | :---: | :---: | :---: |
+| Upstream original | `4.44 GH/s` | `4.62 GH/s` | `1.00×` |
+| GPU optimizations only | `4.50 GH/s` | `8.20 GH/s` | `1.01×` (`1.85×` w/ `-t`) |
+| **This fork (full + `ed25519_fast` + early-reject)** | **`8.47 GH/s`** | — | **`1.91×`** |
 
 ### CUDA 13.x Compatibility
 
 * **Supported Toolkits**: CUDA 11.5+ through **CUDA 13.x** (drivers **r580+** for CUDA 13.x).
 * **Supported Architectures under CUDA 13.x**: Turing (`sm_75`) through Blackwell (`sm_100` / `sm_120`).
-  * Note: CUDA 13.0 removed support for Maxwell, Pascal, and Volta (`sm_50`–`sm_72`). If you use an older GPU, build with CUDA 12.x.
-* **Enabled Optimizations**:
-  * Dynamic NVRTC compilation matching the detected GPU compute capability (`-arch=compute_XY`).
-  * Native `lop3.b32` and `__funnelshift_l` hardware instructions.
-  * Opt-in `#pragma enable_smem_spilling` automatically enabled on CUDA 13+ / `sm_75+` so any rare register spills use shared memory (~10× lower latency than L2).
-  * `Makefile` defaults to `ARCH=native` (supports GCC 15 / Clang 20 on CUDA 13.0+).
+  * Note: CUDA 13.0 removed support for Maxwell, Pascal, and Volta (`sm_50`–`sm_72`). Use CUDA 12.x for older GPUs.
+* Automatically passes `-arch=compute_XY` to NVRTC and enables `#pragma enable_smem_spilling` on CUDA 13+ / `sm_75+`.
+* `Makefile` defaults to `ARCH=native` (supports GCC 15 / Clang 20 on CUDA 13.0+) and compiles `ed25519_fast.cpp` with `-O3 -march=native`.
 
 ### Build Dependencies & Installation
 
 Required components:
 * **CUDA Toolkit** (`nvcc`, `libnvrtc`, CUDA Driver API `libcuda`)
-* **libgcrypt** development headers (`libgcrypt` + `pkg-config`)
+* **libgcrypt** development headers (`libgcrypt` + `pkg-config`, used for non-`ed25519` algorithms)
 * **C++ compiler** (`g++`), `make`
 * **GnuPG 2.1+** (`gpg`, needed only for post-processing/export via `finalize_key.sh`)
 
@@ -27,10 +39,8 @@ Required components:
 ```bash
 sudo apt-get update
 sudo apt-get install -y build-essential pkg-config libgcrypt20-dev gnupg
-# Install CUDA Toolkit from NVIDIA's official repo (example for CUDA 13.x):
+# Install CUDA Toolkit from NVIDIA's official repo:
 # https://developer.nvidia.com/cuda-downloads
-# Or distro package if available:
-# sudo apt-get install -y nvidia-cuda-toolkit
 ```
 
 #### Fedora / RHEL
@@ -60,7 +70,7 @@ make clean && make
 # Specify GPU architecture explicitly (e.g., RTX 30xx=sm_86, RTX 40xx=sm_89, RTX 50xx=sm_120):
 make clean && make ARCH=sm_89
 
-# For CUDA < 11.5 (where -arch=native is unavailable), always pass ARCH=sm_XX:
+# For CUDA < 11.5 (where -arch=native is unavailable), pass ARCH=sm_XX explicitly:
 make clean && make ARCH=sm_75
 ```
 
@@ -82,21 +92,29 @@ $ ./gpg-fingerprint-filter-gpu --help
   -h, --help
 ```
 
-During execution, progress is printed once per second with zero GPU overhead:
+Live progress is printed once per second with zero GPU overhead:
 ```text
-Speed: 1.24 GH/s | HitP: 2.34% | Avg: 3.5s | P99: 16.0s
+Speed: 8.47 GH/s | HitP: 0.15% | Avg: 9.2h | P99: 1.8d
 ```
-* **`Speed`**: End-to-end effective throughput (auto-scaled `H/s`–`TH/s`).
-* **`HitP`**: Cumulative probability of having found at least one match so far ($1 - e^{-p \cdot \text{count}}$).
-* **`Avg`**: Expected average time ($1 / (p \cdot \text{speed})$).
-* **`P99`**: 99% confidence upper bound ($-\ln(0.01) / (p \cdot \text{speed})$).
+When a match is found, the full 40-char fingerprint, exact creation timestamp, and elapsed time are printed:
+```text
+Result found!
+Fingerprint:   <40-HEX-FINGERPRINT>
+Creation time: <UNIX_TS> (YYYY-MM-DD HH:MM:SS UTC)
+Elapsed time:  <duration> (<exact>s)
+GPG key written to output/<ts>.<rand>.gpg
+```
 
 ### Pattern Syntax
 
 * Only matches the **trailing** part of the 40-hex-digit fingerprint.
 * A hex digit (`0`–`9`, `a`–`f`) matches itself.
 * Any other Latin letter (`g`–`z`) matches any hex digit (same letter = same digit).
-* `{N}` repeats the previous digit or group `N` times.
+* **`[...]` lightweight character classes** (ranges, sets, negation, zero runtime regex engine):
+  * `[1-9]`, `[a-f]`, `[0-9a-f]` (full wildcard, emits zero instructions)
+  * `[02468ace]` (16-bit lookup mask)
+  * `[^0]` (negated class)
+* `{N}` repeats the previous digit, character class, or group `N` times.
 * `(PATTERN)` groups a sub-pattern.
 * `|` separates multiple alternative patterns.
 
@@ -105,35 +123,31 @@ Examples:
 * `x{8}` equals regex `([0-9a-f])\1{7}$`
 * `(xy){4}` equals regex `([0-9a-f][0-9a-f])\1{3}$`
 * `xxxxa{4}` equals regex `([0-9a-f])\1{3}aaaa$`
+* `[0-9a-f]{4}ffaa[1-9]{4}[a-f]{4}`
 
 ### Post-Processing & Clean Key Export (`finalize_key.sh`)
 
-The raw output file (`<output>/<timestamp>.<rand>.gpg`) contains an unencrypted primary secret key plus a placeholder `NONAME` UID. Use `finalize_key.sh` to process it inside an isolated temporary `GNUPGHOME` (never touching your `~/.gnupg`):
+The raw output file (`<output>/<timestamp>.<rand>.gpg`) contains an unencrypted primary secret key plus a placeholder `NONAME` UID. Use `finalize_key.sh` inside an isolated temporary `GNUPGHOME` (never touching `~/.gnupg`) to remove `NONAME`, add one or more UIDs (email optional), complete the key to **3 keys total** (primary + `encr` + `auth`/`sign`), and export clean standalone key files (`<FPR>.pub.asc`, `<FPR>.sec.asc`, `<FPR>.sub.asc`):
 
-1. Imports the matched `.gpg` artifact.
-2. Adds your real UID(s) (multiple optional emails supported).
-3. Deletes the placeholder `NONAME` UID completely.
-4. Completes the key to **3 keys total**: primary key (preserving the vanity fingerprint) + encryption subkey (`encr`) + 3rd subkey (`auth` by default, or `sign`).
-5. Exports clean, standalone key files containing only this key and no extra data:
-   * `<FPR>.pub.asc` (public key)
-   * `<FPR>.sec.asc` (full secret key with all 3 keys)
-   * `<FPR>.sub.asc` (secret subkeys only)
-
-Example:
 ```bash
-./finalize_key.sh \
-  -i ./out/1700000000.12345.gpg \
-  -n "Alice" \
-  -e alice@example.com \
-  -a alice@work.example.com \
-  -t 2y \
-  -o ./exported_keys
+./finalize_key.sh <key.gpg> -u "<uid>" [-u "<uid>" ...] [out_dir] [options]
 ```
 
-Optional flags:
-* `--third-usage sign` to make the 3rd subkey a signing subkey instead of authentication.
-* `--binary` to export binary `.gpg` files instead of ASCII-armored `.asc`.
-* `--passphrase "<pass>"` to encrypt the exported secret keys.
+Examples:
+```bash
+# Single name only (no email), default output directory (./exported_keys):
+./finalize_key.sh out/1700000000.12345.gpg -u "Alice"
+
+# Multiple UIDs (with and without email) and custom output directory:
+./finalize_key.sh out/1700000000.12345.gpg \
+  -u "Alice <alice@example.com>" \
+  -u "Alice <alice@work.example.com>" \
+  -u "Alice" \
+  ./exported_keys
+
+# Extra options:
+./finalize_key.sh out/1700000000.12345.gpg -u "Alice <alice@example.com>" ./exported_keys -t 0 --third-usage sign --binary
+```
 
 ### Manual Import (Optional)
 

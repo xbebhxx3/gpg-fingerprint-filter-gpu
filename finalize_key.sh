@@ -4,19 +4,19 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage:
-  ./finalize_key.sh -i <input.gpg> [UID options] [options]
+  ./finalize_key.sh <key.gpg> -u "<uid>" [-u "<uid>" ...] [out_dir] [options]
 
-UID Options (provide at least one -n/--name or -u/--uid):
-  -n, --name <name>           Name for UID (repeatable; bare name UID if no -e/--email given)
-  -e, --email <email>         Optional email UID (repeatable; paired with the first -n/--name)
-  -a, --extra-email <email>   Alias for -e/--email (repeatable)
-  -u, --uid <full_uid>        Full custom UID string, repeatable
-                              (e.g. "Alice", "Alice <a@example.com>", "Alice (Work) <b@work.com>")
-      --comment <text>        Optional comment added to -n/-e generated UIDs
+Positional Arguments:
+  <key.gpg>                   Matched secret key file from gpg-fingerprint-filter-gpu
+  [out_dir]                   Optional output directory [default: ./exported_keys]
+
+UID Options (repeatable; email is optional):
+  -u, --uid "<uid>"           UID string, e.g. "Alice", "Alice <a@example.com>",
+                              "Alice (Work) <b@work.com>"
 
 Other Options:
-  -i, --input <file>          Matched secret key file from gpg-fingerprint-filter-gpu (*.gpg)
-  -o, --out-dir <dir>         Output directory for exported clean keys [default: ./exported_keys]
+  -i, --input <file>          Same as <key.gpg>
+  -o, --out-dir <dir>         Same as [out_dir]
   -t, --expires <expr>        Subkey expiration (e.g. 0, 1y, 2y, 2028-12-31) [default: 2y]
       --enc-algo <algo>       Encryption subkey algorithm [default: auto from primary]
       --third-algo <algo>     3rd subkey algorithm [default: auto from primary]
@@ -26,111 +26,90 @@ Other Options:
   -h, --help                  Show this help
 
 Examples:
-  # Name only (no email):
-  ./finalize_key.sh -i key.gpg -n "Alice"
+  # Single bare name (no email), default output directory:
+  ./finalize_key.sh out/1700000000.123.gpg -u "Alice"
 
-  # One name + multiple emails:
-  ./finalize_key.sh -i key.gpg -n "Alice" -e alice@a.com -e alice@b.com
+  # Multiple UIDs with and without email, custom output directory:
+  ./finalize_key.sh out/1700000000.123.gpg -u "Alice <alice@a.com>" -u "Alice <alice@b.com>" -u "Alice" ./my_keys
 
-  # Multiple names / custom UID group:
-  ./finalize_key.sh -i key.gpg -u "Alice" -u "Alice <alice@a.com>" -u "Alice Work <w@b.com>"
+  # Pass extra options:
+  ./finalize_key.sh out/1700000000.123.gpg -u "Alice <alice@a.com>" ./my_keys -t 0 --binary
 EOF
 }
 
 INPUT_GPG=""
-NAMES=()
-EMAILS=()
-CUSTOM_UIDS=()
-OUT_DIR="./exported_keys"
+OUT_DIR=""
+UIDS=()
 EXPIRES="2y"
 ENC_ALGO=""
 THIRD_ALGO=""
 THIRD_USAGE="auth"
-COMMENT=""
 BINARY=0
 PASSPHRASE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -i|--input)       INPUT_GPG="$2"; shift 2 ;;
-    -n|--name)        NAMES+=("$2"); shift 2 ;;
-    -e|--email|-a|--extra-email)
-                      EMAILS+=("$2"); shift 2 ;;
-    -u|--uid)         CUSTOM_UIDS+=("$2"); shift 2 ;;
     -o|--out-dir)     OUT_DIR="$2"; shift 2 ;;
+    -u|--uid)         UIDS+=("$2"); shift 2 ;;
     -t|--expires)     EXPIRES="$2"; shift 2 ;;
     --enc-algo)       ENC_ALGO="$2"; shift 2 ;;
     --third-algo)     THIRD_ALGO="$2"; shift 2 ;;
     --third-usage)    THIRD_USAGE="$2"; shift 2 ;;
-    --comment)        COMMENT="$2"; shift 2 ;;
     --binary)         BINARY=1; shift ;;
     --passphrase)     PASSPHRASE="$2"; shift 2 ;;
     -h|--help)        usage; exit 0 ;;
-    *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+    --)               shift; break ;;
+    -*)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+    *)
+      if [[ -z "$INPUT_GPG" ]]; then
+        INPUT_GPG="$1"
+      elif [[ -z "$OUT_DIR" ]]; then
+        OUT_DIR="$1"
+      else
+        echo "Unexpected positional argument: $1" >&2
+        usage >&2
+        exit 1
+      fi
+      shift
+      ;;
   esac
 done
 
+# Consume any remaining args after --
+while [[ $# -gt 0 ]]; do
+  if [[ -z "$INPUT_GPG" ]]; then
+    INPUT_GPG="$1"
+  elif [[ -z "$OUT_DIR" ]]; then
+    OUT_DIR="$1"
+  else
+    echo "Unexpected positional argument: $1" >&2
+    usage >&2
+    exit 1
+  fi
+  shift
+done
+
+[[ -z "$OUT_DIR" ]] && OUT_DIR="./exported_keys"
+
 if [[ -z "$INPUT_GPG" || ! -f "$INPUT_GPG" ]]; then
   echo "Error: input .gpg file not found: $INPUT_GPG" >&2
+  usage >&2
+  exit 1
+fi
+if [[ ${#UIDS[@]} -eq 0 ]]; then
+  echo "Error: provide at least one -u \"<uid>\"." >&2
+  usage >&2
   exit 1
 fi
 if [[ "$THIRD_USAGE" != "auth" && "$THIRD_USAGE" != "sign" ]]; then
   echo "Error: --third-usage must be 'auth' or 'sign'." >&2
   exit 1
 fi
-
-format_uid() {
-  local name="$1"
-  local email="${2:-}"
-  if [[ -n "$email" ]]; then
-    if [[ -n "$COMMENT" ]]; then
-      printf '%s (%s) <%s>' "$name" "$COMMENT" "$email"
-    else
-      printf '%s <%s>' "$name" "$email"
-    fi
-  else
-    if [[ -n "$COMMENT" ]]; then
-      printf '%s (%s)' "$name" "$COMMENT"
-    else
-      printf '%s' "$name"
-    fi
-  fi
-}
-
-# Build final ordered UID list (emails are optional; multiple names, emails, and custom UIDs allowed)
-FINAL_UIDS=()
-if [[ ${#NAMES[@]} -gt 0 ]]; then
-  if [[ ${#EMAILS[@]} -gt 0 ]]; then
-    # Pair first name with every email
-    for email in "${EMAILS[@]}"; do
-      FINAL_UIDS+=("$(format_uid "${NAMES[0]}" "$email")")
-    done
-    # Any additional -n names are added as bare name UIDs
-    for ((i = 1; i < ${#NAMES[@]}; i++)); do
-      FINAL_UIDS+=("$(format_uid "${NAMES[$i]}" "")")
-    done
-  else
-    # No email supplied: every -n becomes a bare name UID
-    for name in "${NAMES[@]}"; do
-      FINAL_UIDS+=("$(format_uid "$name" "")")
-    done
-  fi
-elif [[ ${#EMAILS[@]} -gt 0 ]]; then
-  # Only email(s) given without -n
-  for email in "${EMAILS[@]}"; do
-    FINAL_UIDS+=("<${email}>")
-  done
-fi
-
-for u in "${CUSTOM_UIDS[@]}"; do
-  FINAL_UIDS+=("$u")
-done
-
-if [[ ${#FINAL_UIDS[@]} -eq 0 ]]; then
-  echo "Error: provide at least one UID via -n/--name, -e/--email, or -u/--uid." >&2
-  exit 1
-fi
-
 command -v gpg >/dev/null 2>&1 || { echo "Error: gpg is not installed." >&2; exit 1; }
 
 umask 077
@@ -186,8 +165,8 @@ detect_algos() {
 }
 detect_algos
 
-# 2. Add new UID(s) (first UID becomes primary)
-for uid_str in "${FINAL_UIDS[@]}"; do
+# 2. Add all requested UIDs (email is optional in each -u)
+for uid_str in "${UIDS[@]}"; do
   "${GPG_BASE[@]}" "${PASS_ARGS[@]}" --quick-add-uid "$FPR" "$uid_str"
 done
 
@@ -206,7 +185,7 @@ if "${GPG_BASE[@]}" --with-colons --list-keys "$FPR" | awk -F: '$1=="uid" && $10
   exit 1
 fi
 
-"${GPG_BASE[@]}" "${PASS_ARGS[@]}" --quick-set-primary-uid "$FPR" "${FINAL_UIDS[0]}"
+"${GPG_BASE[@]}" "${PASS_ARGS[@]}" --quick-set-primary-uid "$FPR" "${UIDS[0]}"
 
 # 4. Complete the key to 3 keys total: primary + encryption subkey + 3rd subkey (auth/sign)
 "${GPG_BASE[@]}" "${PASS_ARGS[@]}" --quick-add-key "$FPR" "$ENC_ALGO" encr "$EXPIRES"
@@ -232,8 +211,8 @@ chmod 600 "$SEC_FILE" "$SUB_FILE"
 chmod 644 "$PUB_FILE"
 
 echo "Done! Fingerprint preserved: $FPR"
-echo "UIDs (${#FINAL_UIDS[@]}):"
-for uid_str in "${FINAL_UIDS[@]}"; do
+echo "UIDs (${#UIDS[@]}):"
+for uid_str in "${UIDS[@]}"; do
   echo "  - $uid_str"
 done
 echo "Exported files:"
