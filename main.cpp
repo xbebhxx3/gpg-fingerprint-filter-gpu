@@ -98,7 +98,9 @@ int _main(const Config &conf) {
     const double hit_prob = manager.pattern_probability();
     constexpr double LN_100 = 4.60517018598809136804;
 
-    std::unique_ptr<GPGKey> inflight[2];
+    GPGKey inflight[2];
+    bool has_inflight[2] = { false, false };
+    uint8_t fast_pkt[54];
     int slot = 0;
     bool found_and_stop = false;
 
@@ -112,11 +114,16 @@ int _main(const Config &conf) {
             break;
         }
 
-        // Overlap next key preparation & H2D/kernel launch with the other stream.
-        auto next_key = std::unique_ptr<GPGKey>(new GPGKey(key_worker.recv_key()));
-        auto packet = next_key->load_fpr_hash_packet();
-        manager.submit_key(slot, packet);
-        inflight[slot] = std::move(next_key);
+        // Overlap next key preparation & H2D/kernel launch with the other stream (zero heap on ed25519).
+        inflight[slot] = key_worker.recv_key();
+        has_inflight[slot] = true;
+        if (inflight[slot].is_fast_ed25519()) {
+            const size_t pkt_len = inflight[slot].write_fast_ed25519_fpr_packet(fast_pkt);
+            manager.submit_key(slot, fast_pkt, pkt_len);
+        } else {
+            auto packet = inflight[slot].load_fpr_hash_packet();
+            manager.submit_key(slot, packet);
+        }
 
         const int prev = slot ^ 1;
         if (manager.is_pending(prev)) {
@@ -124,11 +131,11 @@ int _main(const Config &conf) {
             count += batch_hashes;
 
             if (result_time != UINT32_MAX) {
-                save_found_key(conf, *inflight[prev], result_time);
+                save_found_key(conf, inflight[prev], result_time);
                 if (!conf.batch_mode)
                     found_and_stop = true;
             }
-            inflight[prev].reset();
+            has_inflight[prev] = false;
 
             auto t1 = std::chrono::steady_clock::now();
             if (std::chrono::duration<double>(t1 - last_print).count() >= 1.0) {
@@ -158,12 +165,12 @@ int _main(const Config &conf) {
                 continue;
             const u32 result_time = manager.finish_slot(drain);
             count += batch_hashes;
-            if (result_time != UINT32_MAX && inflight[drain]) {
-                save_found_key(conf, *inflight[drain], result_time);
+            if (result_time != UINT32_MAX && has_inflight[drain]) {
+                save_found_key(conf, inflight[drain], result_time);
                 if (!conf.batch_mode)
                     break;
             }
-            inflight[drain].reset();
+            has_inflight[drain] = false;
         }
     }
 

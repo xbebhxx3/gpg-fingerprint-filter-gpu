@@ -1,11 +1,12 @@
 #ifndef _GPG_HELPER_HPP_
 #define _GPG_HELPER_HPP_
 
-#include <vector>
-#include <thread>
-
 #include <atomic>
 #include <cstdint>
+#include <deque>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include <gcrypt.h>
 
@@ -22,17 +23,25 @@ private:
         PK_EDDSA = 22,
     };
 
-    openpgp_pk_algos pk_algo;
-    uint32_t creation_time;
+    openpgp_pk_algos pk_algo = PK_EDDSA;
+    uint32_t creation_time = 0;
+    bool fast_ed25519_ = false;
+    uint8_t ed_seed_[32] = {};
+    uint8_t ed_pub_[32] = {};
     std::vector<std::vector<uint8_t>> private_params;
     std::vector<std::vector<uint8_t>> public_params;
 public:
+    GPGKey() = default;
     explicit GPGKey(const std::string &algorithm);
 
     GPGKey(const GPGKey&) = delete;
     GPGKey& operator=(const GPGKey&) = delete;
     GPGKey(GPGKey&&) = default;
     GPGKey& operator=(GPGKey&&) = default;
+
+    bool is_fast_ed25519() const { return fast_ed25519_; }
+    // Writes exact 54-byte OpenPGP v4 Ed25519 fingerprint packet directly into out[54] (zero heap).
+    size_t write_fast_ed25519_fpr_packet(uint8_t out[54]) const;
 
     std::vector<uint8_t> load_fpr_hash_packet() const;
     std::vector<uint8_t> load_seckey_packet() const;

@@ -41,7 +41,7 @@ private:
     bool slot_pending_[NUM_STREAMS] = {};
 
     void compile_fused_kernel(u32 n_chunk);
-    void prepare_key(const std::vector<u8> &pubkey, u32 *out_words, u32 &n_chunk, u32 &a1, u32 &const_r1) const;
+    void prepare_key(const u8 *pubkey_data, size_t pubkey_len, u32 *out_words, u32 &n_chunk, u32 &a1, u32 &const_r1) const;
 
 public:
     CudaManager(int n_block, int thread_per_block, unsigned long base_time);
@@ -52,7 +52,8 @@ public:
     ~CudaManager();
 
     void load_patterns(const std::string &input);
-    void submit_key(int slot, const std::vector<u8> &key);
+    void submit_key(int slot, const u8 *key_data, size_t key_len);
+    void submit_key(int slot, const std::vector<u8> &key) { submit_key(slot, key.data(), key.size()); }
     u32 finish_slot(int slot);
     bool is_pending(int slot) const { return slot_pending_[slot]; }
     int num_streams() const { return NUM_STREAMS; }
