@@ -1,14 +1,13 @@
 #ifndef _KEY_TEST_HPP_
 #define _KEY_TEST_HPP_
 
+#include <string>
 #include <vector>
 #include <cstdint>
 
 #include <cuda.h>
-#include <cuda_runtime_api.h>
 
 #include "error_check.hpp"
-#define CUDA_CALL(func, args...) error_wrapper<cudaError_t>(#func, (func)(args), cudaSuccess, cudaGetErrorString)
 #define CU_CALL(func, args...) error_wrapper<CUresult>(#func, (func)(args), CUDA_SUCCESS, cuGetErrorName_wrapper)
 
 using u32 = std::uint32_t;
@@ -16,22 +15,32 @@ using u8 = std::uint8_t;
 
 class CudaManager {
 private:
-    u32 *h[5] = {};
-    u32 key_time0 = 0;
+    static constexpr int NUM_STREAMS = 2;
+    static constexpr u32 MAX_CHUNK_WORDS = 208; // max 13 SHA-1 chunks (832 bytes)
 
-    int n_block_;
-    int thread_per_block_;
-    unsigned long base_time_;
+    u32 n_block_;
+    u32 thread_per_block_;
+    u32 batch_size_;
+    u32 base_time_;
 
-    u32 load_key(const std::vector<u8> &pubkey) const;
-    void gpu_proc_chunk(u32 n_chunk, u32 key_time0) const;
-    void gpu_pattern_check();
+    std::string pattern_;
+    u32 compiled_n_chunk_ = 0;
 
     CUcontext cu_context = nullptr;
-    CUdevice cu_device;
+    CUdevice cu_device = 0;
     CUmodule cu_module = nullptr;
     CUfunction cu_kernel = nullptr;
-    CUdeviceptr cu_result = 0;
+    CUdeviceptr d_chunks = 0;
+
+    CUstream streams_[NUM_STREAMS] = {};
+    CUdeviceptr d_result_[NUM_STREAMS] = {};
+    u32 *h_result_[NUM_STREAMS] = {};
+    u32 *h_chunks_[NUM_STREAMS] = {};
+    u32 slot_key_time0_[NUM_STREAMS] = {};
+    bool slot_pending_[NUM_STREAMS] = {};
+
+    void compile_fused_kernel(u32 n_chunk);
+    void prepare_key(const std::vector<u8> &pubkey, u32 *out_words, u32 &n_chunk, u32 &a1, u32 &const_r1) const;
 
 public:
     CudaManager(int n_block, int thread_per_block, unsigned long base_time);
@@ -42,8 +51,10 @@ public:
     ~CudaManager();
 
     void load_patterns(const std::string &input);
-    void test_key(const std::vector<u8> &key);
-    u32 get_result_time() const;
+    void submit_key(int slot, const std::vector<u8> &key);
+    u32 finish_slot(int slot);
+    bool is_pending(int slot) const { return slot_pending_[slot]; }
+    int num_streams() const { return NUM_STREAMS; }
 };
 
 const char *cuGetErrorName_wrapper(CUresult);

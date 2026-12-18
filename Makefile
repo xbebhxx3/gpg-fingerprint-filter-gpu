@@ -1,5 +1,6 @@
 NVCC = nvcc
-NVCCFLAGS += -O3 -std=c++14 --compiler-options -Wall,-Wextra
+ARCH ?= native
+NVCCFLAGS += -O3 -std=c++14 -arch=$(ARCH) --compiler-options -Wall,-Wextra
 INC = `pkg-config --cflags libgcrypt`
 LIBS = `pkg-config --libs libgcrypt` -lgcrypt -lnvrtc -lcuda
 

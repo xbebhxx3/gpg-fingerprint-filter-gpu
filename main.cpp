@@ -1,6 +1,8 @@
+#include <chrono>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 
 #include <csignal>
 #include <cstring>
@@ -32,58 +34,105 @@ struct Config {
     bool batch_mode;
 };
 
+static void save_found_key(const Config &conf, GPGKey &key, u32 result_time) {
+    key.set_creation_time(result_time);
+    auto packet = key.load_seckey_packet();
+    // add random to avoid collision
+    auto filename = conf.output + "/" + std::to_string(result_time) +
+                    "." + std::to_string(rand()) + ".gpg";
+    std::ofstream fout(filename, std::ios::binary);
+    fout.write(reinterpret_cast<const char*>(packet.data()), packet.size());
+
+    // user-id packet
+    fout.write("\xb4\x06NONAME", 8);
+
+    puts("\nResult found!");
+    printf("GPG key written to %s\n", filename.c_str());
+}
+
 int _main(const Config &conf) {
-    signal(SIGINT, signal_handler); 
-    signal(SIGTERM, signal_handler); 
+    signal(SIGINT, signal_handler);
+    signal(SIGTERM, signal_handler);
     umask(0077);
 
-    const int thread_per_block = conf.thread_per_block;
-    const int time_offset = conf.time_offset;
-
-    const int num_block = time_offset / thread_per_block;
+    const unsigned long thread_per_block = conf.thread_per_block;
+    const unsigned long time_offset = conf.time_offset;
+    const unsigned long num_block = time_offset / thread_per_block;
+    const unsigned long long batch_hashes =
+        static_cast<unsigned long long>(num_block) *
+        static_cast<unsigned long long>(thread_per_block);
 
     GPGWorker key_worker(conf.gpg_thread, conf.algorithm);
-    CudaManager manager(num_block, thread_per_block, conf.base_time);
+    CudaManager manager(static_cast<int>(num_block),
+                        static_cast<int>(thread_per_block),
+                        conf.base_time);
     manager.load_patterns(conf.pattern);
+
+    std::unique_ptr<GPGKey> inflight[2];
+    int slot = 0;
+    bool found_and_stop = false;
 
     unsigned long long count = 0ULL;
     auto t0 = std::chrono::steady_clock::now();
+    auto last_print = t0;
 
-    while (true) {
+    while (!found_and_stop) {
         if (cleanup_flag) {
             fprintf(stderr, "\nSignal caught! Let's exit...\n");
             break;
         }
 
-        // generate key
-        auto key = key_worker.recv_key();
-        manager.test_key(key.load_fpr_hash_packet());
-        u32 result_time = manager.get_result_time();
+        // Overlap next key preparation & H2D/kernel launch with the other stream.
+        auto next_key = std::unique_ptr<GPGKey>(new GPGKey(key_worker.recv_key()));
+        auto packet = next_key->load_fpr_hash_packet();
+        manager.submit_key(slot, packet);
+        inflight[slot] = std::move(next_key);
 
-        if (result_time != UINT32_MAX) {
-            key.set_creation_time(result_time);
-            auto packet = key.load_seckey_packet();
-            // add random to avoid collision
-            auto filename = conf.output + "/" + std::to_string(result_time) +
-                            "." + std::to_string(rand()) + ".gpg";
-            std::ofstream fout(filename, std::ios::binary);
-            fout.write((char*)packet.data(), packet.size());
+        const int prev = slot ^ 1;
+        if (manager.is_pending(prev)) {
+            const u32 result_time = manager.finish_slot(prev);
+            count += batch_hashes;
 
-            // user-id packet
-            fout.write("\xb4\x06NONAME", 8);
+            if (result_time != UINT32_MAX) {
+                save_found_key(conf, *inflight[prev], result_time);
+                if (!conf.batch_mode)
+                    found_and_stop = true;
+            }
+            inflight[prev].reset();
 
-            puts("\nResult found!");
-            printf("GPG key written to %s\n", filename.c_str());
-
-            if (!conf.batch_mode)
-                break;
+            auto t1 = std::chrono::steady_clock::now();
+            if (std::chrono::duration<double>(t1 - last_print).count() >= 0.25) {
+                double elapsed = std::chrono::duration<double>(t1 - t0).count();
+                printf("\rSpeed: %.4lf hashes / sec", count / elapsed);
+                fflush(stdout);
+                last_print = t1;
+            }
         }
 
-        auto t1 = std::chrono::steady_clock::now();
-        std::chrono::duration<double> elapsed = t1 - t0;
-        count += num_block * thread_per_block;
-        printf("\rSpeed: %.4lf hashes / sec", count / elapsed.count());
+        slot = prev;
     }
+
+    // Drain any remaining in-flight stream on exit/signal.
+    if (!found_and_stop) {
+        for (int s = 0; s < manager.num_streams(); s++) {
+            const int drain = (slot + s) & 1;
+            if (!manager.is_pending(drain))
+                continue;
+            const u32 result_time = manager.finish_slot(drain);
+            count += batch_hashes;
+            if (result_time != UINT32_MAX && inflight[drain]) {
+                save_found_key(conf, *inflight[drain], result_time);
+                if (!conf.batch_mode)
+                    break;
+            }
+            inflight[drain].reset();
+        }
+    }
+
+    auto t1 = std::chrono::steady_clock::now();
+    double elapsed = std::chrono::duration<double>(t1 - t0).count();
+    if (elapsed > 0.0)
+        printf("\rSpeed: %.4lf hashes / sec\n", count / elapsed);
 
     key_worker.shutdown();
     return 0;

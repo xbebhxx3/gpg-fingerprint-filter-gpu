@@ -13,12 +13,12 @@ private:
     std::deque<T> stack;
     size_type max_size;
 
-    std::mutex mutex;
+    mutable std::mutex mutex;
     std::condition_variable cond_var_push;
     std::condition_variable cond_var_pop;
 
 public:
-    explicit SafeStack(size_type size): max_size(size) { };
+    explicit SafeStack(size_type size): max_size(size) { }
 
     SafeStack(const SafeStack&) = delete;
     SafeStack& operator= (const SafeStack&) = delete;
@@ -28,7 +28,7 @@ public:
         T instance(std::forward<Args>(args)...);
 
         std::unique_lock<std::mutex> lock(mutex);
-        cond_var_push.wait(lock, [=]{ return !full(); });
+        cond_var_push.wait(lock, [this]{ return stack.size() < max_size; });
 
         stack.emplace_back(std::move(instance));
 
@@ -38,7 +38,7 @@ public:
 
     T pop() {
         std::unique_lock<std::mutex> lock(mutex);
-        cond_var_pop.wait(lock, [=]{ return !empty(); });
+        cond_var_pop.wait(lock, [this]{ return !stack.empty(); });
 
         T ret(std::move(stack.back()));
         stack.pop_back();
@@ -50,11 +50,14 @@ public:
     }
 
     bool empty() const {
-        return stack.size() == 0;
+        std::lock_guard<std::mutex> lock(mutex);
+        return stack.empty();
     }
 
-    bool full() const {
-        return stack.size() >= max_size;
+    void clear() {
+        std::lock_guard<std::mutex> lock(mutex);
+        stack.clear();
+        cond_var_push.notify_all();
     }
 };
 
