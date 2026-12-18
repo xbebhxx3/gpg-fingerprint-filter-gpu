@@ -16,7 +16,7 @@ using u8 = std::uint8_t;
 class CudaManager {
 private:
     static constexpr int NUM_STREAMS = 2;
-    static constexpr u32 MAX_CHUNK_WORDS = 208; // max 13 SHA-1 chunks (832 bytes)
+    static constexpr u32 MAX_CHUNK_WORDS = 216; // 208 chunk words + 8 precomputed chunk-0 expanded words
 
     u32 n_block_;
     u32 thread_per_block_;

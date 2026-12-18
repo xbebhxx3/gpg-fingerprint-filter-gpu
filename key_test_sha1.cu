@@ -16,7 +16,7 @@ void CudaManager::prepare_key(const std::vector<u8> &pubkey,
     const u32 buf_len2 = buf_len + 1u + pad_zero + 8u;
     const u32 n_words = buf_len2 >> 2;
 
-    DIE_ON_ERR(MAX_CHUNK_WORDS >= n_words);
+    DIE_ON_ERR(208u >= n_words);
 
     std::memset(out_words, 0, buf_len2);
 
@@ -61,4 +61,21 @@ void CudaManager::prepare_key(const std::vector<u8> &pubkey,
     constexpr u32 e1 = d0;
     const u32 f1 = d1 ^ (b1 & (c1 ^ d1));
     const_r1 = rotl32(a1, 5) + f1 + e1 + 0x5A827999u;
+
+    // Precompute the 8 chunk-0 expanded message words that are independent of timestamp w[1].
+    // Indices: {16, 18, 19, 21, 22, 24, 27, 30} stored at out_words[208..215].
+    u32 tmp_w[31];
+    for (int i = 0; i < 16; i++)
+        tmp_w[i] = out_words[i];
+    tmp_w[1] = 0;
+    for (int i = 16; i <= 30; i++)
+        tmp_w[i] = rotl32(tmp_w[i - 3] ^ tmp_w[i - 8] ^ tmp_w[i - 14] ^ tmp_w[i - 16], 1);
+    out_words[208] = tmp_w[16];
+    out_words[209] = tmp_w[18];
+    out_words[210] = tmp_w[19];
+    out_words[211] = tmp_w[21];
+    out_words[212] = tmp_w[22];
+    out_words[213] = tmp_w[24];
+    out_words[214] = tmp_w[27];
+    out_words[215] = tmp_w[30];
 }

@@ -178,8 +178,22 @@ static std::string compile_single_pattern(const std::string &pattern, u32 &used_
 }
 
 // Emits unrolled SHA-1 rounds [start_i, end_i] using cyclic register naming (zero MOVs).
+static int precomputed_chunk0_ext_idx(int i) {
+    switch (i) {
+        case 16: return 0;
+        case 18: return 1;
+        case 19: return 2;
+        case 21: return 3;
+        case 22: return 4;
+        case 24: return 5;
+        case 27: return 6;
+        case 30: return 7;
+        default: return -1;
+    }
+}
+
 static std::array<std::string, 5> emit_sha1_rounds(
-        std::stringstream &ss, int start_i, int end_i) {
+        std::stringstream &ss, int start_i, int end_i, bool is_chunk0) {
     std::array<std::string, 5> v = {"a", "b", "c", "d", "e"};
 
     for (int i = start_i; i <= end_i; i++) {
@@ -208,8 +222,13 @@ static std::array<std::string, 5> emit_sha1_rounds(
             const int i3 = (i - 3) & 15;
             const int i8 = (i - 8) & 15;
             const int i14 = (i - 14) & 15;
-            ss << "    w[" << i0 << "] = rotl32(w[" << i3 << "] ^ w[" << i8
-               << "] ^ w[" << i14 << "] ^ w[" << i0 << "], 1);\n";
+            const int ext_idx = is_chunk0 ? precomputed_chunk0_ext_idx(i) : -1;
+            if (ext_idx >= 0) {
+                ss << "    w[" << i0 << "] = cb[" << (208 + ext_idx) << "];\n";
+            } else {
+                ss << "    w[" << i0 << "] = rotl32(sha1_parity(w[" << i3 << "], w[" << i8
+                   << "], w[" << i14 << "]) ^ w[" << i0 << "], 1);\n";
+            }
             ss << "    " << v[4] << " += rotl32(" << v[0] << ", 5) + "
                << f_fn << "(" << v[1] << ", " << v[2] << ", " << v[3] << ") + "
                << k_hex << " + w[" << i0 << "];\n";
@@ -268,7 +287,7 @@ static std::string build_fused_kernel_src(
 typedef unsigned int u32;
 
 extern "C" {
-__constant__ u32 chunk_buffer[2][208];
+__constant__ u32 chunk_buffer[2][216];
 }
 
 __device__ __forceinline__ u32 rotl32(u32 x, int n) {
@@ -338,7 +357,7 @@ void fused_sha1_pattern(
     const bool need_h4 = (used_words & 0x10u) != 0;
 
     const int chunk0_end = single_chunk ? final_end_round : 79;
-    auto v0 = emit_sha1_rounds(ss, 2, chunk0_end);
+    auto v0 = emit_sha1_rounds(ss, 2, chunk0_end, true);
 
     if (single_chunk) {
         if (need_h0) ss << "    u32 h0 = " << final_word_expr(v0, chunk0_end, 0) << " + 0x67452301u;\n";
@@ -359,7 +378,7 @@ void fused_sha1_pattern(
             ss << "\n    #pragma unroll\n"
                << "    for (int i = 0; i < 16; i++) w[i] = cb[" << (ch * 16) << " + i];\n"
                << "    a = h0; b = h1; c = h2; d = h3; e = h4;\n";
-            auto vc = emit_sha1_rounds(ss, 0, end_r);
+            auto vc = emit_sha1_rounds(ss, 0, end_r, false);
             if (!last || need_h0) ss << "    h0 += " << final_word_expr(vc, end_r, 0) << ";\n";
             if (!last || need_h1) ss << "    h1 += " << final_word_expr(vc, end_r, 1) << ";\n";
             if (!last || need_h2) ss << "    h2 += " << final_word_expr(vc, end_r, 2) << ";\n";
