@@ -111,9 +111,9 @@ static void save_found_key(const Config &conf, GPGKey &key, u32 result_time, dou
     key.set_creation_time(result_time);
     auto fpr_hex = compute_sha1_hex(key.load_fpr_hash_packet());
     auto packet = key.load_seckey_packet();
-    // add random to avoid collision
+    // Trailing 16-char fingerprint short ID avoids collisions between matched keys.
     auto filename = conf.output + "/" + std::to_string(result_time) +
-                    "." + std::to_string(rand()) + ".gpg";
+                    "." + fpr_hex.substr(fpr_hex.size() - 16) + ".gpg";
     std::ofstream fout(filename, std::ios::binary);
     fout.write(reinterpret_cast<const char*>(packet.data()), packet.size());
 
@@ -203,11 +203,13 @@ int _main(const Config &conf) {
                 double speed = count / elapsed;
                 double cum_hit_pct = -std::expm1(-hit_prob * static_cast<double>(count)) * 100.0;
                 double avg_sec = (hit_prob > 0.0 && speed > 0.0) ? (1.0 / (hit_prob * speed)) : INFINITY;
+                double eta_sec = (avg_sec > elapsed) ? (avg_sec - elapsed) : 0.0;
                 double p99_sec = avg_sec * LN_100;
-                printf("\rSpeed: %s | HitP: %.2f%% | Avg: %s | P99: %s   ",
+                printf("\rSpeed: %s | HitP: %.2f%% | Avg: %s | ETA: %s | P99: %s   ",
                        format_rate(speed).c_str(),
                        cum_hit_pct,
                        format_duration(avg_sec).c_str(),
+                       format_duration(eta_sec).c_str(),
                        format_duration(p99_sec).c_str());
                 fflush(stdout);
                 last_print = t1;

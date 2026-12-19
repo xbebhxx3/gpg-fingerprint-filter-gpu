@@ -352,14 +352,9 @@ static bool compile_single_pattern(const std::string &pattern,
 
 static int precomputed_chunk0_ext_idx(int i) {
     switch (i) {
-        case 16: return 0;
-        case 18: return 1;
-        case 19: return 2;
-        case 21: return 3;
-        case 22: return 4;
-        case 24: return 5;
-        case 27: return 6;
-        case 30: return 7;
+        case 16: case 18: case 19: case 21:
+        case 22: case 24: case 27: case 30:
+            return i - 16;
         default: return -1;
     }
 }
@@ -429,6 +424,16 @@ static std::string final_word_expr(const std::array<std::string, 5> &v, int end_
 }
 
 
+static std::array<u32, 80> chunk0_rot_masks() {
+    std::array<u32, 80> m = {};
+    m[1] = 1u;
+    for (int i = 16; i < 80; i++) {
+        const u32 x = m[i - 3] ^ m[i - 8] ^ m[i - 14] ^ m[i - 16];
+        m[i] = (x << 1) | (x >> 31);
+    }
+    return m;
+}
+
 static std::string build_fused_kernel_src_ilp(
         const std::vector<CompiledBranch> &branches,
         u32 thread_per_block,
@@ -442,12 +447,41 @@ static std::string build_fused_kernel_src_ilp(
     ss << R"(
 typedef unsigned int u32;
 
-extern "C" {
-__constant__ u32 chunk_buffer[2][216];
-}
+struct ChunkData { u32 w[272]; };
 
 __device__ __forceinline__ u32 rotl32(u32 x, int n) {
     return __funnelshift_l(x, x, n);
+}
+
+__device__ __forceinline__ u32 xor2(u32 a, u32 b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
+    u32 r;
+    asm("lop3.b32 %0, %1, %2, 0, 0x96;" : "=r"(r) : "r"(a), "r"(b));
+    return r;
+#else
+    return a ^ b;
+#endif
+}
+
+__device__ __forceinline__ u32 xor3(u32 a, u32 b, u32 c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
+    u32 r;
+    asm("lop3.b32 %0, %1, %2, %3, 0x96;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    return r;
+#else
+    return a ^ b ^ c;
+#endif
+}
+
+__device__ __forceinline__ u32 add_imad(u32 a, u32 b, u32 one) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u32 r;
+    asm("mad.lo.u32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(one), "r"(b));
+    return r;
+#else
+    (void)one;
+    return a + b;
+#endif
 }
 
 __device__ __forceinline__ u32 sha1_ch(u32 b, u32 c, u32 d) {
@@ -486,40 +520,103 @@ __device__ __forceinline__ u32 sha1_maj(u32 b, u32 c, u32 d) {
 
 extern "C" __global__ __launch_bounds__()" << thread_per_block << R"()
 void fused_sha1_pattern(
-        u32 t0, u32 a1, u32 const_r1, u32 slot, u32 * __restrict__ result) {
+        u32 t0, u32 a1, u32 const_r1, u32 one, ChunkData cbd, u32 * __restrict__ result) {
     const u32 base_idx = (blockIdx.x * blockDim.x + threadIdx.x) * )" << ilp << R"(u;
-    const u32 * __restrict__ cb = chunk_buffer[slot];
+    const u32 * __restrict__ cb = cbd.w;
 
-    // Shared constant chunk-0 schedule words (only slot 1 depends on timestamp).
+    // Chunk-0 words 0..15; word 1 is replaced by the per-thread timestamp.
     u32 ws[16];
     #pragma unroll
     for (int i = 0; i < 16; i++)
         ws[i] = cb[i];
 )";
 
-    for (u32 k = 0; k < ilp; k++) {
-        ss << "    const u32 idx_" << k << " = base_idx + " << k << "u;\n";
-        ss << "    const u32 w1_" << k << " = t0 - idx_" << k << ";\n";
-        ss << "    u32 w_" << k << "[16];\n";
-        ss << "    w_" << k << "[1] = w1_" << k << ";\n";
-        ss << "    u32 a_" << k << " = const_r1 + w1_" << k << ";\n";
-        ss << "    u32 b_" << k << " = a1;\n";
-        ss << "    u32 c_" << k << " = 0x59D148C0u;\n";
-        ss << "    u32 d_" << k << " = 0x7BF36AE2u;\n";
-        ss << "    u32 e_" << k << " = 0x98BADCFEu;\n";
+    const auto rot_masks = chunk0_rot_masks();
+    bool need_rot[32] = {};
+    for (int i = 16; i <= final_end_round; i++)
+        for (int r = 1; r < 32; r++)
+            if ((rot_masks[i] >> r) & 1u)
+                need_rot[r] = true;
+
+    // Reuse pairs of rotations that co-occur in several schedule words.
+    const u32 share_bits48 = (1u << 4) | (1u << 8);
+    const u32 share_bits67 = (1u << 6) | (1u << 7);
+    bool share48 = false;
+    bool share67 = false;
+    for (int i = 16; i <= final_end_round; i++) {
+        if ((rot_masks[i] & share_bits48) == share_bits48)
+            share48 = true;
+        if ((rot_masks[i] & share_bits67) == share_bits67)
+            share67 = true;
     }
+
+    for (u32 k = 0; k < ilp; k++) {
+        const std::string ks = std::to_string(k);
+        ss << "    const u32 idx_" << ks << " = base_idx + " << ks << "u;\n";
+        ss << "    const u32 w1_" << ks << " = t0 - idx_" << ks << ";\n";
+        for (int r = 1; r < 32; r++) {
+            if (!need_rot[r])
+                continue;
+            ss << "    const u32 R_" << ks << "_" << r << " = rotl32(w1_" << ks << ", " << r << ");\n";
+        }
+        if (share48)
+            ss << "    const u32 X48_" << ks << " = xor2(R_" << ks << "_4, R_" << ks << "_8);\n";
+        if (share67)
+            ss << "    const u32 X67_" << ks << " = xor2(R_" << ks << "_6, R_" << ks << "_7);\n";
+        ss << "    u32 a_" << ks << " = const_r1 + w1_" << ks << ";\n";
+        ss << "    u32 b_" << ks << " = a1;\n";
+        ss << "    u32 c_" << ks << " = 0x59D148C0u;\n";
+        ss << "    u32 d_" << ks << " = 0x7BF36AE2u;\n";
+        ss << "    u32 e_" << ks << " = 0x98BADCFEu;\n";
+    }
+
+    auto linear_expr = [&](int i, u32 lane) -> std::string {
+        u32 mask = rot_masks[i];
+        const bool use48 = share48 && ((mask & share_bits48) == share_bits48);
+        const bool use67 = share67 && ((mask & share_bits67) == share_bits67);
+        if (use48)
+            mask &= ~share_bits48;
+        if (use67)
+            mask &= ~share_bits67;
+
+        std::vector<std::string> terms;
+        terms.push_back("cb[" + std::to_string(208 + i - 16) + "]");
+        if (mask & 1u)
+            terms.push_back("w1_" + std::to_string(lane));
+        if (use48)
+            terms.push_back("X48_" + std::to_string(lane));
+        if (use67)
+            terms.push_back("X67_" + std::to_string(lane));
+        for (int r = 1; r < 32; r++) {
+            if ((mask >> r) & 1u)
+                terms.push_back("R_" + std::to_string(lane) + "_" + std::to_string(r));
+        }
+
+        // Reduce with 3-input XOR gates (lop3 0x96), balancing tree depth.
+        while (terms.size() > 2) {
+            std::vector<std::string> next;
+            size_t t = 0;
+            for (; t + 2 < terms.size(); t += 3)
+                next.push_back("xor3(" + terms[t] + ", " + terms[t + 1] + ", " + terms[t + 2] + ")");
+            for (; t < terms.size(); t++)
+                next.push_back(terms[t]);
+            terms.swap(next);
+        }
+        if (terms.size() == 2)
+            return "xor2(" + terms[0] + ", " + terms[1] + ")";
+        return terms[0];
+    };
 
     std::vector<std::array<std::string, 5>> vs(ilp);
     for (u32 k = 0; k < ilp; k++) {
-        std::string ks = std::to_string(k);
+        const std::string ks = std::to_string(k);
         vs[k] = {"a_" + ks, "b_" + ks, "c_" + ks, "d_" + ks, "e_" + ks};
     }
 
-    std::array<bool, 16> is_var = {};
-    is_var[1] = true;
-
     const int main_end = use_early_reject ? 75 : final_end_round;
     const bool skip_main_rot = !use_early_reject && (final_end_round <= 76);
+    // With early reject, round-75 b rotation is only consumed by the rare tail branch.
+    const bool defer_main_rot75 = use_early_reject;
 
     auto round_consts = [](int i, const char *&f_fn, const char *&k_hex) {
         if (i < 20)      { f_fn = "sha1_ch";     k_hex = "0x5A827999u"; }
@@ -528,53 +625,33 @@ void fused_sha1_pattern(
         else             { f_fn = "sha1_parity"; k_hex = "0xCA62C1D6u"; }
     };
 
-    auto slot_name = [&](u32 lane, int slot_i) -> std::string {
-        if (is_var[slot_i]) return "w_" + std::to_string(lane) + "[" + std::to_string(slot_i) + "]";
-        return "ws[" + std::to_string(slot_i) + "]";
+    auto emit_round = [&](int i, u32 k, const std::array<std::string, 5> &v,
+                          const char *f_fn, const char *k_hex, const std::string &ind) {
+        const std::string w_expr = (i < 16) ? ("ws[" + std::to_string(i) + "]") : linear_expr(i, k);
+        const std::string t = "_t_" + std::to_string(k) + "_" + std::to_string(i);
+        ss << ind << "u32 wi = " << w_expr << ";\n";
+        ss << ind << "u32 " << t << " = rotl32(" << v[0] << ", 5) + "
+           << f_fn << "(" << v[1] << ", " << v[2] << ", " << v[3] << ");\n";
+        ss << ind << t << " = add_imad(" << t << ", " << k_hex << ", one);\n";
+        ss << ind << v[4] << " = add_imad(" << v[4] << ", " << t << ", one);\n";
+        ss << ind << v[4] << " = add_imad(" << v[4] << ", wi, one);\n";
     };
 
     // Interleaved rounds 2..main_end (round-major to expose ILP across lanes).
     for (int i = 2; i <= main_end; i++) {
         const char *f_fn, *k_hex;
         round_consts(i, f_fn, k_hex);
-
-        if (i >= 16) {
-            const int i0 = i & 15;
-            const int i3 = (i - 3) & 15;
-            const int i8 = (i - 8) & 15;
-            const int i14 = (i - 14) & 15;
-            const int ext_idx = precomputed_chunk0_ext_idx(i);
-            if (ext_idx >= 0) {
-                is_var[i0] = false;
-                ss << "    ws[" << i0 << "] = cb[" << (208 + ext_idx) << "];\n";
-            } else if (!is_var[i0] && !is_var[i3] && !is_var[i8] && !is_var[i14]) {
-                ss << "    ws[" << i0 << "] = rotl32(sha1_parity(ws[" << i3 << "], ws[" << i8
-                   << "], ws[" << i14 << "]) ^ ws[" << i0 << "], 1);\n";
-            } else {
-                for (u32 k = 0; k < ilp; k++) {
-                    ss << "    w_" << k << "[" << i0 << "] = rotl32(sha1_parity("
-                       << slot_name(k, i3) << ", " << slot_name(k, i8) << ", "
-                       << slot_name(k, i14) << ") ^ " << slot_name(k, i0) << ", 1);\n";
-                }
-                is_var[i0] = true;
-            }
-        }
-
-        const int w_slot = (i < 16) ? i : (i & 15);
         for (u32 k = 0; k < ilp; k++) {
-            const std::string w_expr = slot_name(k, w_slot);
-            ss << "    " << vs[k][4] << " += rotl32(" << vs[k][0] << ", 5) + "
-               << f_fn << "(" << vs[k][1] << ", " << vs[k][2] << ", " << vs[k][3] << ") + "
-               << k_hex << " + " << w_expr << ";\n";
+            ss << "    {\n";
+            emit_round(i, k, vs[k], f_fn, k_hex, "        ");
+            ss << "    }\n";
         }
-        if (!(skip_main_rot && i == main_end)) {
-            for (u32 k = 0; k < ilp; k++) {
+        if (!(skip_main_rot && i == main_end) && !(defer_main_rot75 && i == main_end)) {
+            for (u32 k = 0; k < ilp; k++)
                 ss << "    " << vs[k][1] << " = rotl32(" << vs[k][1] << ", 30);\n";
-            }
         }
-        for (u32 k = 0; k < ilp; k++) {
+        for (u32 k = 0; k < ilp; k++)
             vs[k] = {vs[k][4], vs[k][0], vs[k][1], vs[k][2], vs[k][3]};
-        }
     }
 
     // Per-lane check & optional rare tail rounds (76..final_end_round).
@@ -593,29 +670,16 @@ void fused_sha1_pattern(
                 ss << ") {\n";
             }
 
-            // Copy schedule slots locally so a hit on one lane never mutates shared ws[].
             std::array<std::string, 5> vk = vs[k];
-            std::array<bool, 16> local_var = is_var;
+            if (defer_main_rot75)
+                ss << "            " << vk[2] << " = rotl32(" << vk[2] << ", 30);\n";
             const bool skip_last_rot = (final_end_round <= 76);
             for (int i = 76; i <= final_end_round; i++) {
                 const char *f_fn, *k_hex;
                 round_consts(i, f_fn, k_hex);
-                const int i0 = i & 15;
-                const int i3 = (i - 3) & 15;
-                const int i8 = (i - 8) & 15;
-                const int i14 = (i - 14) & 15;
-                auto lslot = [&](int s_i) -> std::string {
-                    return local_var[s_i]
-                        ? ("w_" + std::to_string(k) + "[" + std::to_string(s_i) + "]")
-                        : ("ws[" + std::to_string(s_i) + "]");
-                };
-                ss << "            w_" << k << "[" << i0 << "] = rotl32(sha1_parity("
-                   << lslot(i3) << ", " << lslot(i8) << ", " << lslot(i14)
-                   << ") ^ " << lslot(i0) << ", 1);\n";
-                local_var[i0] = true;
-                ss << "            " << vk[4] << " += rotl32(" << vk[0] << ", 5) + "
-                   << f_fn << "(" << vk[1] << ", " << vk[2] << ", " << vk[3] << ") + "
-                   << k_hex << " + w_" << k << "[" << i0 << "];\n";
+                ss << "            {\n";
+                emit_round(i, k, vk, f_fn, k_hex, "                ");
+                ss << "            }\n";
                 if (!(skip_last_rot && i == final_end_round))
                     ss << "            " << vk[1] << " = rotl32(" << vk[1] << ", 30);\n";
                 vk = {vk[4], vk[0], vk[1], vk[2], vk[3]};
@@ -707,7 +771,7 @@ static std::string build_fused_kernel_src(
         ? rotl32_host(branches[0].exact_h4_val - 0xC3D2E1F0u, 2u)
         : 0u;
 
-    if (single_chunk && ilp > 1) {
+    if (single_chunk) {
         return build_fused_kernel_src_ilp(
             branches, thread_per_block, ilp, final_end_round,
             need_h0, need_h1, need_h2, need_h3, need_h4,
@@ -718,9 +782,7 @@ static std::string build_fused_kernel_src(
     ss << R"(
 typedef unsigned int u32;
 
-extern "C" {
-__constant__ u32 chunk_buffer[2][216];
-}
+struct ChunkData { u32 w[272]; };
 
 __device__ __forceinline__ u32 rotl32(u32 x, int n) {
     return __funnelshift_l(x, x, n);
@@ -762,10 +824,11 @@ __device__ __forceinline__ u32 sha1_maj(u32 b, u32 c, u32 d) {
 
 extern "C" __global__ __launch_bounds__()" << thread_per_block << R"()
 void fused_sha1_pattern(
-        u32 t0, u32 a1, u32 const_r1, u32 slot, u32 * __restrict__ result) {
+        u32 t0, u32 a1, u32 const_r1, u32 one, ChunkData cbd, u32 * __restrict__ result) {
+    (void)one;
     const u32 index = blockIdx.x * blockDim.x + threadIdx.x;
     const u32 w1 = t0 - index;
-    const u32 * __restrict__ cb = chunk_buffer[slot];
+    const u32 * __restrict__ cb = cbd.w;
 
     u32 w[16];
     #pragma unroll
@@ -914,7 +977,6 @@ void CudaManager::compile_fused_kernel(u32 n_chunk) {
         cuModuleUnload(cu_module);
         cu_module = nullptr;
         cu_kernel = nullptr;
-        d_chunks = 0;
     }
 
     nvrtcProgram prog;
@@ -957,8 +1019,5 @@ void CudaManager::compile_fused_kernel(u32 n_chunk) {
 
     CU_CALL(cuModuleLoadData, &cu_module, ptx.data());
     CU_CALL(cuModuleGetFunction, &cu_kernel, cu_module, "fused_sha1_pattern");
-
-    size_t chunks_bytes = 0;
-    CU_CALL(cuModuleGetGlobal, &d_chunks, &chunks_bytes, cu_module, "chunk_buffer");
     compiled_n_chunk_ = n_chunk;
 }

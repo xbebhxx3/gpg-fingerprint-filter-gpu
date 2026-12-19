@@ -16,7 +16,7 @@ using u8 = std::uint8_t;
 class CudaManager {
 private:
     static constexpr int NUM_STREAMS = 2;
-    static constexpr u32 MAX_CHUNK_WORDS = 216; // 208 chunk words + 8 precomputed chunk-0 expanded words
+    static constexpr u32 MAX_CHUNK_WORDS = 272; // 208 chunk words + 64 precomputed chunk-0 schedule constants
 
     u32 n_block_;
     u32 thread_per_block_;
@@ -33,7 +33,6 @@ private:
     CUdevice cu_device = 0;
     CUmodule cu_module = nullptr;
     CUfunction cu_kernel = nullptr;
-    CUdeviceptr d_chunks = 0;
 
     CUstream streams_[NUM_STREAMS] = {};
     CUdeviceptr d_result_[NUM_STREAMS] = {};
