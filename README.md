@@ -1,6 +1,6 @@
 ## gpg-fingerprint-filter-gpu — Faster! Even Faster!
 
-Generate an OpenPGP key whose fingerprint matches a specific pattern. — nearly **2× faster** than upstream on `ed25519`.
+Generate an OpenPGP key whose fingerprint matches a specific pattern — nearly **3× faster** than upstream on `ed25519`.
 
 Key optimizations:
 * **Fused single NVRTC kernel** (eliminates intermediate `h[0..4]` VRAM round-trips and cuts kernel launches to 1 per key).
@@ -13,11 +13,12 @@ Key optimizations:
 
 Tested on **NVIDIA GeForce RTX 4060 Laptop GPU** (`sm_89`), `-a ed25519 'ffffffffffff'`:
 
-| Version | `-t 15552000` (default) | Speedup (default) |
+| Version | `-t 15552000` (default) | `-t 100000000` | Speedup (default) |
 | :--- | :---: | :---: | :---: |
 | Upstream original | `4.44 GH/s` | `4.62 GH/s` | `1.00×` |
 | GPU optimizations only | `4.50 GH/s` | `8.20 GH/s` | `1.01×` (`1.85×` w/ `-t`) |
-| **This fork (full + `ed25519_fast` + early-reject + linear schedule)** | **`~12.1 GH/s`** | **`~12.0-12.2 GH/s`** | **`~2.7×`** |
+| Prior baseline (`ed25519_fast` + early-reject) | `8.47 GH/s` | — | `1.91×` |
+| **This fork (full + linear schedule + `mad.lo.u32` + `cmem[0]`)** | **`12.38 GH/s`** | **`~12.2-12.36 GH/s`** | **`2.79×`** |
 
 
 ### Build Dependencies & Installation
@@ -102,6 +103,7 @@ GPG key written to output/<ts>.<16-hex-fingerprint>.gpg
 
 ### Pattern Syntax
 
+* Only matches the **trailing** part of the 40-hex-digit fingerprint.
 * A hex digit (`0`–`9`, `a`–`f`) matches itself.
 * Any other Latin letter (`g`–`z`) matches any hex digit (same letter = same digit).
 * **`[...]` lightweight character classes** (ranges, sets, negation, zero runtime regex engine):
