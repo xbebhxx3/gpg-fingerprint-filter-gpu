@@ -1,5 +1,7 @@
 ## gpg-fingerprint-filter-gpu — Faster! Even Faster!
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25756466.svg)](https://doi.org/10.5281/zenodo.25756466)
+
 Generate an OpenPGP key whose fingerprint matches a specific pattern — nearly **3× faster** than upstream on `ed25519`.
 
 Key optimizations:
