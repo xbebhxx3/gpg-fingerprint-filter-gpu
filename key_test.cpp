@@ -67,20 +67,15 @@ void CudaManager::submit_key(int slot, const u8 *key_data, size_t key_len) {
     }
 
     const u32 key_time0 = base_time_;
-    const u32 slot_u = static_cast<u32>(slot);
     slot_key_time0_[slot] = key_time0;
 
-    CUdeviceptr dst_chunks = d_chunks + static_cast<size_t>(slot) * MAX_CHUNK_WORDS * sizeof(u32);
-    CU_CALL(cuMemcpyHtoDAsync, dst_chunks, h_chunks_[slot],
-            static_cast<size_t>(n_chunk) * 16u * sizeof(u32), streams_[slot]);
-    CU_CALL(cuMemcpyHtoDAsync, dst_chunks + 208u * sizeof(u32), h_chunks_[slot] + 208u,
-            8u * sizeof(u32), streams_[slot]);
-
+    u32 one = 1u;
     void *args[] = {
         const_cast<u32*>(&key_time0),
         &a1,
         &const_r1,
-        const_cast<u32*>(&slot_u),
+        &one,
+        h_chunks_[slot],
         &d_result_[slot]
     };
     CU_CALL(cuLaunchKernel,

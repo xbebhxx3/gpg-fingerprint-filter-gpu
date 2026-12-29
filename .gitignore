@@ -5,3 +5,7 @@ gpg-fingerprint-filter-gpu
 *.pgp
 *.asc
 *.ptx
+*.cubin
+exported_keys/
+output/
+*.zip
